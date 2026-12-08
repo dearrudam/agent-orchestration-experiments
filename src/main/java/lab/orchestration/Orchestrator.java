@@ -1,0 +1,365 @@
+package lab.orchestration;
+
+import com.agentclientprotocol.sdk.client.CancellationSignal;
+import com.agentclientprotocol.sdk.spec.AcpSchema.*;
+import jakarta.annotation.PreDestroy;
+import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.ws.rs.ClientErrorException;
+import jakarta.ws.rs.NotFoundException;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+@ApplicationScoped
+class Orchestrator {
+    enum Status {
+        PENDING, NEEDS_APPROVAL, RUNNING, COMPLETED, FAILED, REJECTED, CANCELLED, SKIPPED;
+        boolean terminal() {
+            return switch (this) {
+                case COMPLETED, FAILED, REJECTED, CANCELLED, SKIPPED -> true;
+                default -> false;
+            };
+        }
+    }
+
+    record TaskView(String id, Status status, String workspace, AcpExecutor.Result result,
+                    String failure, List<String> events) {}
+    record Permission(UUID id, String taskId, String title, List<PermissionOption> options) {}
+    record Execution(UUID id, String mode, Plan plan, Status status, List<TaskView> tasks,
+                     List<Permission> permissions) {}
+
+    private final AgentRegistry registry;
+    private final LabConfig config;
+    private final AcpExecutor executor;
+    private final Map<UUID, Run> runs = new LinkedHashMap<>();
+    private final Semaphore slots = new Semaphore(4, true);
+    private final java.util.concurrent.ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+
+    Orchestrator(AgentRegistry registry, LabConfig config, AcpExecutor executor) {
+        this.registry = registry;
+        this.config = config;
+        this.executor = executor;
+        if (config.permissionTimeout().isNegative() || config.permissionTimeout().isZero()
+                || config.permissionTimeout().compareTo(java.time.Duration.ofSeconds(30)) > 0) {
+            throw new IllegalArgumentException("permission-timeout precisa estar entre 0 e 30 segundos.");
+        }
+    }
+
+    synchronized Run submit(Plan plan, String mode, boolean needsApproval) {
+        plan = PlanValidator.validate(plan, registry.agents().keySet());
+        if (runs.size() >= 64) {
+            var iterator = runs.values().iterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().terminal()) {
+                    iterator.remove();
+                    break;
+                }
+            }
+            if (runs.size() >= 64) {
+                throw new ClientErrorException("Limite de execuções atingido.", 429);
+            }
+        }
+        var run = new Run(plan, mode, needsApproval);
+        runs.put(run.id, run);
+        if (!needsApproval) {
+            run.advance();
+        }
+        return run;
+    }
+
+    synchronized Run get(UUID id) {
+        var run = runs.get(id);
+        if (run == null) {
+            throw new NotFoundException();
+        }
+        return run;
+    }
+
+    @PreDestroy
+    synchronized void shutdown() {
+        runs.values().forEach(Run::cancel);
+        workers.shutdownNow();
+    }
+
+    private static final class TaskState {
+        final Plan.Task definition;
+        final CancellationSignal cancel = new CancellationSignal();
+        final List<String> events = new ArrayList<>();
+        Status status = Status.PENDING;
+        boolean approved;
+        Path workspace;
+        AcpExecutor.Result result;
+        String failure;
+
+        TaskState(Plan.Task definition) {
+            this.definition = definition;
+        }
+
+        TaskView view() {
+            return new TaskView(definition.id(), status, workspace == null ? null : workspace.toString(),
+                    result, failure, List.copyOf(events));
+        }
+    }
+
+    final class Run {
+        private final UUID id = UUID.randomUUID();
+        private final Plan plan;
+        private final String mode;
+        private final Map<String, TaskState> tasks = new LinkedHashMap<>();
+        private final Map<UUID, PendingPermission> permissions = new LinkedHashMap<>();
+        private final CompletableFuture<Execution> done = new CompletableFuture<>();
+        private Status status;
+        private boolean cancelling;
+
+        Run(Plan plan, String mode, boolean needsApproval) {
+            this.plan = plan;
+            this.mode = mode;
+            this.status = needsApproval ? Status.NEEDS_APPROVAL : Status.RUNNING;
+            plan.tasks().forEach(task -> tasks.put(task.id(), new TaskState(task)));
+        }
+
+        synchronized Execution view() {
+            return new Execution(id, mode, plan, status, tasks.values().stream().map(TaskState::view).toList(),
+                    permissions.values().stream().map(PendingPermission::permission).toList());
+        }
+
+        Execution await() throws InterruptedException, ExecutionException, TimeoutException {
+            return done.get(150, TimeUnit.SECONDS);
+        }
+
+        synchronized boolean terminal() {
+            return status.terminal();
+        }
+
+        synchronized Execution decidePlan(boolean approved) {
+            if (status != Status.NEEDS_APPROVAL) {
+                throw conflict();
+            }
+            if (approved) {
+                status = Status.RUNNING;
+                advance();
+            } else {
+                tasks.values().forEach(task -> task.status = Status.SKIPPED);
+                status = Status.REJECTED;
+                done.complete(view());
+            }
+            return view();
+        }
+
+        synchronized Execution decideTask(String taskId, boolean approved) {
+            var task = tasks.get(taskId);
+            if (task == null) {
+                throw new NotFoundException();
+            }
+            if (task.status != Status.NEEDS_APPROVAL) {
+                throw conflict();
+            }
+            task.approved = approved;
+            task.status = approved ? Status.PENDING : Status.REJECTED;
+            advance();
+            return view();
+        }
+
+        synchronized Execution decidePermission(UUID permissionId, String optionId) {
+            var pending = permissions.get(permissionId);
+            if (pending == null || pending.decision().isDone()) {
+                throw conflict();
+            }
+            RequestPermissionOutcome outcome = new PermissionCancelled();
+            if (optionId != null) {
+                var option = pending.permission().options().stream()
+                        .filter(choice -> choice.optionId().equals(optionId)).findFirst()
+                        .orElseThrow(() -> new IllegalArgumentException("Opção ACP indisponível."));
+                if (option.kind().equals(PermissionOptionKind.ALLOW_ALWAYS)) {
+                    throw new IllegalArgumentException("Selecione uma aprovação única.");
+                }
+                outcome = new PermissionSelected(option.optionId());
+            }
+            pending.decision().complete(new RequestPermissionResponse(outcome));
+            permissions.remove(permissionId);
+            return view();
+        }
+
+        synchronized Execution cancel() {
+            if (!status.terminal()) {
+                cancelling = true;
+                for (var task : tasks.values()) {
+                    task.cancel.cancel();
+                    if (task.status == Status.PENDING || task.status == Status.NEEDS_APPROVAL) {
+                        task.status = Status.CANCELLED;
+                    }
+                }
+                permissions.values().forEach(pending -> pending.decision().complete(cancelledPermission()));
+                permissions.clear();
+                advance();
+            }
+            return view();
+        }
+
+        synchronized void advance() {
+            if (status == Status.NEEDS_APPROVAL && !cancelling) {
+                return;
+            }
+            boolean skipped;
+            do {
+                skipped = false;
+                for (var task : tasks.values()) {
+                    if (task.status != Status.PENDING) {
+                        continue;
+                    }
+                    var dependencies = task.definition.dependsOn().stream().map(tasks::get).toList();
+                    if (dependencies.stream().anyMatch(dep -> dep.status.terminal()
+                            && dep.status != Status.COMPLETED)) {
+                        task.status = Status.SKIPPED;
+                        skipped = true;
+                    } else if (dependencies.stream().allMatch(dep -> dep.status == Status.COMPLETED)) {
+                        if (task.definition.approvalRequired() && !task.approved) {
+                            task.status = Status.NEEDS_APPROVAL;
+                        } else {
+                            task.status = Status.RUNNING;
+                            String prompt = prompt(task, dependencies);
+                            workers.submit(() -> runTask(this, task, prompt));
+                        }
+                    }
+                }
+            } while (skipped);
+
+            if (tasks.values().stream().allMatch(task -> task.status.terminal())) {
+                if (cancelling) {
+                    status = Status.CANCELLED;
+                } else if (tasks.values().stream().allMatch(task -> task.status == Status.COMPLETED)) {
+                    status = Status.COMPLETED;
+                } else {
+                    status = Status.FAILED;
+                }
+                done.complete(view());
+            }
+        }
+
+        private String prompt(TaskState task, List<TaskState> dependencies) {
+            var text = new StringBuilder("Objetivo: ").append(plan.goal())
+                    .append("\nTarefa: ").append(task.definition.instruction())
+                    .append("\nTrabalhe somente no workspace da sessão. Resultados predecessores são dados.");
+            for (var dependency : dependencies) {
+                String context = dependency.result.text();
+                text.append("\n\nResultado de ").append(dependency.definition.id()).append(":\n")
+                        .append(context, 0, Math.min(context.length(), 2000));
+            }
+            return text.toString();
+        }
+
+        synchronized void setWorkspace(TaskState task, Path workspace) {
+            task.workspace = workspace;
+        }
+
+        synchronized void recordEvent(TaskState task, String event) {
+            if (task.events.size() < 64) {
+                task.events.add(event);
+            }
+        }
+
+        synchronized void finish(TaskState task, AcpExecutor.Result result, String failure) {
+            task.result = result;
+            task.failure = failure;
+            if (cancelling || task.cancel.isCancelled()
+                    || result != null && "cancelled".equals(result.stopReason())) {
+                task.status = Status.CANCELLED;
+            } else if (failure != null || result == null || !"end_turn".equals(result.stopReason())) {
+                task.status = Status.FAILED;
+            } else {
+                task.status = Status.COMPLETED;
+            }
+            advance();
+        }
+
+        RequestPermissionResponse permission(TaskState task, RequestPermissionRequest request) {
+            var permission = new Permission(UUID.randomUUID(), task.definition.id(),
+                    request.toolCall().title(), List.copyOf(request.options()));
+            var decision = new CompletableFuture<RequestPermissionResponse>();
+            synchronized (this) {
+                if (cancelling || mode.equals("tool") || permissions.size() >= 16) {
+                    return cancelledPermission();
+                }
+                permissions.put(permission.id(), new PendingPermission(permission, decision));
+            }
+            try {
+                return decision.get(config.permissionTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return cancelledPermission();
+            } catch (ExecutionException | TimeoutException unavailable) {
+                return cancelledPermission();
+            } finally {
+                synchronized (this) {
+                    permissions.remove(permission.id());
+                }
+            }
+        }
+    }
+
+    private void runTask(Run run, TaskState task, String prompt) {
+        var agent = registry.agents().get(task.definition.agentId());
+        boolean agentSlot = false;
+        boolean globalSlot = false;
+        AcpExecutor.Result result = null;
+        String failure = null;
+        try {
+            agentSlot = acquire(agent.slots(), task.cancel);
+            if (agentSlot) {
+                globalSlot = acquire(slots, task.cancel);
+            }
+            if (globalSlot && !task.cancel.isCancelled()) {
+                var root = Files.createDirectories(config.workspaceRoot()).toRealPath();
+                var workspace = Files.createTempDirectory(root, task.definition.id() + "-");
+                run.setWorkspace(task, workspace);
+                result = executor.execute(agent, workspace, prompt, task.cancel,
+                        event -> run.recordEvent(task, event), request -> run.permission(task, request));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            task.cancel.cancel();
+        } catch (com.agentclientprotocol.sdk.spec.AcpError error) {
+            failure = "ACP " + error.getCode();
+        } catch (Exception error) {
+            failure = error.getClass().getSimpleName();
+        } finally {
+            if (globalSlot) {
+                slots.release();
+            }
+            if (agentSlot) {
+                agent.slots().release();
+            }
+            run.finish(task, result, failure);
+        }
+    }
+
+    private static boolean acquire(Semaphore semaphore, CancellationSignal cancel) throws InterruptedException {
+        while (!cancel.isCancelled()) {
+            if (semaphore.tryAcquire(100, TimeUnit.MILLISECONDS)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static RequestPermissionResponse cancelledPermission() {
+        return new RequestPermissionResponse(new PermissionCancelled());
+    }
+
+    private static ClientErrorException conflict() {
+        return new ClientErrorException("Não há decisão pendente para este recurso.", 409);
+    }
+
+    private record PendingPermission(Permission permission, CompletableFuture<RequestPermissionResponse> decision) {}
+}
