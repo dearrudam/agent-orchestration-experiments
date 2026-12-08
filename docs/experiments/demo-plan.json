@@ -1,0 +1,8 @@
+{
+  "goal": "Implementar e verificar uma função de normalização de nomes em Python",
+  "tasks": [
+    {"id": "analysis", "agentId": "devin", "instruction": "Proponha testes para normalize(name), que remove espaços das pontas e converte para minúsculas. Devolva apenas texto."},
+    {"id": "implementation", "agentId": "codex", "instruction": "Crie normalize.py e test_normalize.py usando unittest, execute python3 -m unittest e devolva arquivos e resultado no texto.", "dependsOn": ["analysis"]},
+    {"id": "verification", "agentId": "devin", "instruction": "Revise a implementação e os testes recebidos como texto. Reporte lacunas, considerando que este workspace é novo.", "dependsOn": ["implementation"], "approvalRequired": true}
+  ]
+}

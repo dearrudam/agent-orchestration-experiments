@@ -1,0 +1,30 @@
+# Experimentos
+
+Use os [endpoints e perfis](../../README.md) e consulte a [matriz](../technical-feasibility.md) para distinguir evidência controlada e real.
+
+| Nº | Hipótese e procedimento | Resultado esperado |
+|---|---|---|
+| 01 | Envie uma instrução curta para `/direct` e consulte o ID | ACP inicializa, abre sessão e devolve texto e eventos |
+| 02 | Ative a LLM e envie a mesma instrução para `/tool-trials` | O modelo escolhe a ferramenta. Uma repetição não inicia novo subprocesso |
+| 03 | Envie uma intenção para `/intentions`. Revise antes de aprovar | Plano tipado aguarda decisão. Ciclos e agentes desconhecidos são rejeitados |
+| 04 | Submeta `demo-plan.json` em `/plans` | Resultados predecessores entram no prompt seguinte. Erros bloqueiam seus dependentes |
+| 05 | Submeta um plano com duas tarefas sem dependências e agentes diferentes | Os turnos podem se sobrepor. Compare IDs de sessão, diretórios e limites |
+| 06 | Use o plano demo com perfis reais Devin e Codex | Compare o conteúdo transferido e os stop reasons, inspecione arquivos e rode os testes |
+| 07 | Aprove a verificação da demo. Quando o agente pedir uma permissão, responda na rota operacional | A aprovação de negócio inicia a tarefa. A permissão operacional fica limitada ao turno e expira |
+| 08 | Compare a mesma tarefa de normalização de nomes nos três modos | Compare chamadas do coordenador, latência, resultados, falhas e aprovação |
+
+Para o 08, comece com a mesma afirmação de objetivo e a mesma tarefa simples. Use um plano explícito com uma tarefa, a mesma intenção para gerar um plano e o mesmo agente/instrução no ensaio por ferramenta. Verifique arquivos e testes no diretório retornado. A validação usa evidências produzidas no workspace, como o teste controlado que lê `demo.txt` e compara seus bytes ao conteúdo esperado.
+
+## Comparação
+
+| Aspecto | Determinístico | Planejamento com LLM | LLM com ferramenta |
+|---|---|---|---|
+| Entrada | Tarefas e dependências explícitas | Intenção | Tarefa pré-selecionada e autorizada |
+| Chamadas à LLM do coordenador | Zero | Uma geração de plano no caso normal | Uma decisão e uma síntese no caso controlado |
+| Previsibilidade | Grafo fornecido pelo operador | Grafo sujeito a validação e aprovação | O modelo decide se invoca a ferramenta |
+| Latência | Turnos do agente | Planejamento, espera pela revisão e turnos | Geração, turno e síntese no mesmo pedido |
+| Falhas próprias | Validação do grafo e execução | Também parsing do plano e agente inválido | Também omissão, repetição ou seleção inválida de ferramenta |
+| Controle humano | Aprovação opcional por tarefa | Aprovação do plano e opcional por tarefa | Autorização na submissão; permissão operacional cancelada |
+| Reprodutibilidade | Forte se o plano for versionado | Preserve a versão do modelo e o plano aprovado | Preserve a tarefa, a decisão e o resultado da ferramenta |
+
+A LLM pode ajudar quando a equipe recebe intenções pouco estruturadas e precisa decompor tarefas ou escolher especialidades. Um fluxo recorrente, com grafo conhecido, já pode operar de modo determinístico. A comparação de qualidade e latência com modelos e agentes reais depende de medições repetidas.
