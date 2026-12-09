@@ -2,9 +2,37 @@
 
 POC para comparar um coordenador determinístico com um coordenador que usa uma LLM para planejar ou decidir quando delegar. Quarkus expõe a interface HTTP. Java 25 e Virtual Threads executam tarefas independentes. O mesmo cliente síncrono do ACP Java SDK fala JSON-RPC por stdio com os agentes escolhidos.
 
-## Executar
+## Executar os testes
 
-Requisitos JVM: JDK 25 e Maven 3.9.11. Use `mvn verify` para executar o cenário controlado completo, incluindo a API HTTP, um modelo roteirizado e dois perfis que lançam agentes simulados como subprocessos. A suíte dispensa credenciais. Para iniciar a aplicação:
+1. Instale o JDK 25 e o Maven 3.9.11. Se houver mais de um JDK instalado, aponte `JAVA_HOME` para o JDK 25. Confirme com `java -version` e `mvn -version`. A saída dos dois comandos deve indicar Java 25.
+2. Para testar a versão do PR, clone a branch e entre na raiz do projeto, onde está o `pom.xml`.
+
+   ```sh
+   git clone --branch feature/initial-agent-orchestration-experiments https://github.com/dearrudam/agent-orchestration-experiments.git
+   cd agent-orchestration-experiments
+   ```
+
+3. Execute a suíte e valide o build. Na primeira execução, o Maven precisa de acesso aos repositórios de dependências configurados.
+
+   ```sh
+   mvn verify
+   ```
+
+   A saída esperada inclui `Tests run: 8, Failures: 0, Errors: 0, Skipped: 0` e `BUILD SUCCESS`. Os relatórios ficam em `target/surefire-reports/` e os workspaces dos testes em `target/test-workspaces/`.
+
+O Quarkus Test inicia a aplicação para os testes HTTP. O perfil da suíte configura um modelo roteirizado e agentes ACP simulados em subprocessos Java. A suíte roda sem iniciar `quarkus:dev`, instalar os CLIs do Devin e do Codex ou configurar credenciais de LLM.
+
+Para executar somente o cenário de aprovação do plano, use:
+
+```sh
+mvn -Dtest=LabTest#validatesModelPlanAndWaitsForGovernance test
+```
+
+Para testar manualmente com agentes reais, siga as seções [Agentes e modelo](#agentes-e-modelo) e [API HTTP](#api-http).
+
+## Executar a aplicação
+
+Com o JDK 25 e o Maven 3.9.11, inicie a aplicação em modo de desenvolvimento. Em outro terminal, consulte os agentes configurados.
 
 ```sh
 mvn quarkus:dev
