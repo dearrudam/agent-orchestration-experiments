@@ -1,0 +1,54 @@
+package lab.orchestration;
+
+import com.agentclientprotocol.sdk.agent.AcpAgent;
+import com.agentclientprotocol.sdk.agent.AcpAsyncAgent;
+import com.agentclientprotocol.sdk.agent.transport.StdioAcpAgentTransport;
+import com.agentclientprotocol.sdk.spec.AcpSchema.*;
+import reactor.core.publisher.Mono;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
+public final class ScriptedAgent {
+    private ScriptedAgent() {}
+
+    public static void main(String[] args) {
+        var transport = new StdioAcpAgentTransport();
+        var reference = new AtomicReference<AcpAsyncAgent>();
+        var agent = AcpAgent.async(transport)
+                .initializeHandler(request -> Mono.just(new InitializeResponse(1, new AgentCapabilities(), List.of())))
+                .newSessionHandler(request -> Mono.just(new NewSessionResponse(
+                        java.util.UUID.randomUUID().toString(), null, null)))
+                .promptHandler((request, context) -> {
+                    String text = ((TextContent) request.prompt().getFirst()).text();
+                    if (text.contains("ASK_PERMISSION")) {
+                        var call = new ToolCallUpdate("demo", "Write fixture", ToolKind.EDIT, ToolCallStatus.PENDING);
+                        var options = List.of(new PermissionOption("once", "Allow once", PermissionOptionKind.ALLOW_ONCE),
+                                new PermissionOption("reject", "Reject", PermissionOptionKind.REJECT_ONCE));
+                        return reference.get().requestPermission(
+                                        new RequestPermissionRequest(request.sessionId(), call, options))
+                                .flatMap(reply -> context.sendMessage(reply.outcome().getClass().getSimpleName()))
+                                .thenReturn(new PromptResponse(StopReason.END_TURN));
+                    }
+                    if (text.contains("FAIL_TASK")) {
+                        return Mono.just(new PromptResponse(StopReason.REFUSAL));
+                    }
+                    if (text.contains("WRITE_FIXTURE")) {
+                        try {
+                            Files.writeString(Path.of("demo.txt"), "ACP-42\n");
+                        } catch (IOException error) {
+                            throw new UncheckedIOException(error);
+                        }
+                    }
+                    return context.sendMessage("ACP-42\n" + text).thenReturn(new PromptResponse(StopReason.END_TURN));
+                })
+                .build();
+        reference.set(agent);
+        agent.start().subscribe();
+        transport.awaitTermination().block();
+    }
+}
