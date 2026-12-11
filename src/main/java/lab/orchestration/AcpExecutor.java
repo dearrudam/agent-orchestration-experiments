@@ -15,6 +15,7 @@ import java.util.function.Function;
 
 @ApplicationScoped
 class AcpExecutor {
+    static final int OUTPUT_LIMIT = 8000;
     record Result(String sessionId, int protocolVersion, String capabilities, String stopReason, String text) {}
 
     Result execute(AgentRegistry.Agent agent, Path workspace, String instruction, CancellationSignal cancel,
@@ -42,7 +43,7 @@ class AcpExecutor {
                 .sessionUpdateHandler(notification -> {
                     var update = notification.update();
                     if (update instanceof AgentMessageChunk chunk && chunk.content() instanceof TextContent text) {
-                        int length = Math.min(8000 - output.length(), text.text().length());
+                        int length = Math.min(OUTPUT_LIMIT - output.length(), text.text().length());
                         output.append(text.text(), 0, length);
                     }
                     event.accept(update.getClass().getSimpleName());
