@@ -51,8 +51,10 @@ public final class ScriptedAgent {
                     if (text.contains("FAIL_TASK")) {
                         return Mono.just(new PromptResponse(StopReason.REFUSAL));
                     }
-                    boolean commit = text.contains("\nTarefa: WRITE_AND_COMMIT_REPO_FILE\n");
-                    if (commit || text.contains("\nTarefa: WRITE_REPO_FILE\n")) {
+                    String instruction = text.lines().filter(line -> line.startsWith("Tarefa: "))
+                            .findFirst().orElse("");
+                    boolean commit = instruction.equals("Tarefa: WRITE_AND_COMMIT_REPO_FILE");
+                    if (commit || instruction.equals("Tarefa: WRITE_REPO_FILE")) {
                         try {
                             Files.writeString(Path.of("git-artifact.txt"), "artifact-42\n");
                             if (commit) {
@@ -66,7 +68,7 @@ public final class ScriptedAgent {
                         return context.sendMessage("WRITE_REPO_FILE concluído\n" + text)
                                 .thenReturn(new PromptResponse(StopReason.END_TURN));
                     }
-                    if (text.contains("\nTarefa: VERIFY_REPO_FILE\n")) {
+                    if (instruction.equals("Tarefa: VERIFY_REPO_FILE")) {
                         boolean present = Files.isRegularFile(Path.of("git-artifact.txt"));
                         var message = context.sendMessage((present ? "ARTIFACT_PRESENT" : "ARTIFACT_MISSING")
                                 + "\n" + text);
