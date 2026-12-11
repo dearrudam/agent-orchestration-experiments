@@ -83,14 +83,13 @@ class GitArtifactStore {
         var lock = lock(repository.cache());
         lock.lock();
         try {
-            String commit = materialized.inputCommit();
             String status = gitOutput(materialized.workspace(), List.of("status", "--porcelain"));
             if (!status.isBlank()) {
                 git(materialized.workspace(), List.of("add", "-A"));
                 git(materialized.workspace(), identified(List.of("commit", "-m",
                         "Resultado da tarefa " + taskId)));
-                commit = gitOutput(materialized.workspace(), List.of("rev-parse", "HEAD"));
             }
+            String commit = gitOutput(materialized.workspace(), List.of("rev-parse", "HEAD"));
             String ref = "refs/orchestration/" + executionId + "/" + repository.definition().id() + "/" + taskId;
             git(repository.cache(), List.of("update-ref", ref, commit));
             return new Artifact(repository.definition().id(), materialized.inputCommit(), commit, ref);

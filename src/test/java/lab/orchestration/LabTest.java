@@ -67,6 +67,15 @@ class LabTest {
 
     @Test
     void gitRepositoriesMaterializeDependencyArtifactsInDependentWorktree() throws Exception {
+        assertGitHandoff("WRITE_REPO_FILE");
+    }
+
+    @Test
+    void gitRepositoriesPreserveCommitCreatedByAgent() throws Exception {
+        assertGitHandoff("WRITE_AND_COMMIT_REPO_FILE");
+    }
+
+    private void assertGitHandoff(String instruction) throws Exception {
         Path repository = gitRepository();
         var body = Map.of(
                 "goal", "Git handoff",
@@ -76,7 +85,7 @@ class LabTest {
                         "ref", "main")),
                 "tasks", List.of(
                         Map.of("id", "first", "agentId", "codex", "repository", "demo",
-                                "instruction", "WRITE_REPO_FILE", "dependsOn", List.of(),
+                                "instruction", instruction, "dependsOn", List.of(),
                                 "approvalRequired", false),
                         Map.of("id", "second", "agentId", "devin", "repository", "demo",
                                 "instruction", "VERIFY_REPO_FILE", "dependsOn", List.of("first"),

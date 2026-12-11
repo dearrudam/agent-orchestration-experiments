@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -50,16 +51,22 @@ public final class ScriptedAgent {
                     if (text.contains("FAIL_TASK")) {
                         return Mono.just(new PromptResponse(StopReason.REFUSAL));
                     }
-                    if (text.contains("WRITE_REPO_FILE")) {
+                    boolean commit = text.contains("\nTarefa: WRITE_AND_COMMIT_REPO_FILE\n");
+                    if (commit || text.contains("\nTarefa: WRITE_REPO_FILE\n")) {
                         try {
                             Files.writeString(Path.of("git-artifact.txt"), "artifact-42\n");
+                            if (commit) {
+                                git("add", "git-artifact.txt");
+                                git("-c", "user.name=Fixture", "-c", "user.email=fixture@local",
+                                        "commit", "-m", "Commit do agente");
+                            }
                         } catch (IOException error) {
                             throw new UncheckedIOException(error);
                         }
                         return context.sendMessage("WRITE_REPO_FILE concluído\n" + text)
                                 .thenReturn(new PromptResponse(StopReason.END_TURN));
                     }
-                    if (text.contains("VERIFY_REPO_FILE")) {
+                    if (text.contains("\nTarefa: VERIFY_REPO_FILE\n")) {
                         boolean present = Files.isRegularFile(Path.of("git-artifact.txt"));
                         var message = context.sendMessage((present ? "ARTIFACT_PRESENT" : "ARTIFACT_MISSING")
                                 + "\n" + text);
@@ -78,5 +85,21 @@ public final class ScriptedAgent {
         reference.set(agent);
         agent.start().subscribe();
         transport.awaitTermination().block();
+    }
+
+    private static void git(String... arguments) throws IOException {
+        var command = new ArrayList<String>();
+        command.add("git");
+        command.addAll(List.of(arguments));
+        var process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        try {
+            String output = new String(process.getInputStream().readAllBytes());
+            if (process.waitFor() != 0) {
+                throw new IOException("Git do agente falhou: " + output);
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Git do agente interrompido.", error);
+        }
     }
 }
