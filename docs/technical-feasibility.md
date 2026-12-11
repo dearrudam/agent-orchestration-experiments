@@ -14,3 +14,9 @@ Rodada de 8 de dezembro de 2026. Java 25.0.1, Maven 3.9.11, Quarkus 3.32.3, Quar
 | 08 Comparação | Os três caminhos foram exercitados pelo cenário controlado. A comparação qualitativa está em [experimentos](experiments/README.md) | Cronometrar repetições e inspecionar artefatos usando o mesmo cenário com modelo e agentes reais |
 
 Referência anterior: [matriz ACP](https://github.com/dearrudam/acp-experiments/blob/feature/initial-acp-experiments/docs/technical-feasibility.md). O relato local de Devin no projeto anterior não cobre o orquestrador atual.
+
+### Planejamento delegado
+
+| Integração | Evidência | Limitação |
+|---|---|---|
+| Planner ACP síncrono com agente registrado | `AcpPlanningTest` usa um subprocesso controlado e exercita `/intentions` com a LLM direta desabilitada | Qualidade, aderência ao JSON e latência dependem do agente real |

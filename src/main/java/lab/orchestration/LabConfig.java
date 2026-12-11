@@ -14,6 +14,7 @@ interface LabConfig {
     Path workspaceRoot();
     Duration permissionTimeout();
     boolean llmEnabled();
+    Optional<String> planningAgent();
     Map<String, Agent> agents();
 
     interface Agent {

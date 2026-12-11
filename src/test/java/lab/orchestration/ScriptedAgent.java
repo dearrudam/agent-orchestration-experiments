@@ -25,6 +25,19 @@ public final class ScriptedAgent {
                         java.util.UUID.randomUUID().toString(), null, null)))
                 .promptHandler((request, context) -> {
                     String text = ((TextContent) request.prompt().getFirst()).text();
+                    if (text.contains("Apenas planeje.")) {
+                        String plan = """
+                                {"goal":"Demo ACP","tasks":[
+                                {"id":"write","agentId":"codex","instruction":"WRITE_FIXTURE","dependsOn":[]}]}
+                                """;
+                        if (text.contains("INVALID_AGENT")) {
+                            plan = plan.replace("codex", "unknown");
+                        }
+                        if (text.contains("INVALID_JSON")) {
+                            plan += "texto fora do JSON";
+                        }
+                        return context.sendMessage(plan).thenReturn(new PromptResponse(StopReason.END_TURN));
+                    }
                     if (text.contains("ASK_PERMISSION")) {
                         var call = new ToolCallUpdate("demo", "Write fixture", ToolKind.EDIT, ToolCallStatus.PENDING);
                         var options = List.of(new PermissionOption("once", "Allow once", PermissionOptionKind.ALLOW_ONCE),

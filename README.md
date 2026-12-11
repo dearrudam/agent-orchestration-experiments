@@ -78,3 +78,28 @@ curl -fsS http://127.0.0.1:8080/lab/executions/ID/tasks/verification/decision \
 A POC conserva estado em memória e retém até 64 execuções. Um reinício descarta esse estado. Os diretórios de execução permanecem disponíveis para inspeção. Há quatro slots globais e até quatro por agente, com uma tentativa por tarefa. Uma dependência rejeitada ou com falha marca as tarefas dela dependentes como `SKIPPED`. Aprovações de governança registram estado sem abrir uma sessão ACP. Solicitações operacionais expiram e são canceladas se ficarem sem decisão. Na comparação via ferramenta, solicitações operacionais são canceladas, pois a chamada HTTP espera a conclusão.
 
 [A arquitetura](docs/architecture.md) · [Procedimentos](docs/experiments/README.md) · [Matriz de viabilidade](docs/technical-feasibility.md)
+
+## Planejamento via ACP
+
+Defina `ORCHESTRATION_PLANNING_AGENT=devin` para que `POST /lab/intentions`
+delegue o planejamento a uma sessão ACP síncrona do agente registrado. Por exemplo:
+
+```bash
+ORCHESTRATION_PLANNING_AGENT=devin mvn quarkus:dev
+curl -sS http://localhost:8080/lab/intentions \
+  -H 'Content-Type: application/json' \
+  -d '{"intention":"Crie uma tarefa para escrever um README da demo"}'
+```
+
+Configure previamente o CLI e a autenticação do agente. Para selecionar um
+modelo oferecido pelo Devin, configure os argumentos do agente como
+`acp,--model,<modelo>`. Se usar autenticação por variável de ambiente,
+inclua a variável em `orchestration.agents.devin.pass-env`.
+Consulte o [comando devin acp](https://docs.devin.ai/pt-BR/cli/reference/commands#devin-acp).
+
+A sessão usa um workspace dedicado e cancela pedidos de permissão. O agente
+deve devolver um único objeto JSON no formato do plano. O coordenador valida
+o grafo e aguarda aprovação antes de executar as tarefas. Para usar o planner
+via ACP, `orchestration.llm-enabled` pode ficar desabilitada. Sem
+`orchestration.planning-agent`, a rota usa o planner LangChain4j existente
+quando a LLM do coordenador está habilitada.

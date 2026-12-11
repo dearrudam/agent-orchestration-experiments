@@ -28,3 +28,14 @@ Para o 08, comece com a mesma afirmação de objetivo e a mesma tarefa simples. 
 | Reprodutibilidade | Forte se o plano for versionado | Preserve a versão do modelo e o plano aprovado | Preserve a tarefa, a decisão e o resultado da ferramenta |
 
 A LLM pode ajudar quando a equipe recebe intenções pouco estruturadas e precisa decompor tarefas ou escolher especialidades. Um fluxo recorrente, com grafo conhecido, já pode operar de modo determinístico. A comparação de qualidade e latência com modelos e agentes reais depende de medições repetidas.
+
+## 09 · Planejamento via ACP
+
+Hipótese: o coordenador pode aceitar uma intenção e produzir um plano aprovado
+pelo operador usando apenas uma sessão ACP para a geração.
+Execute `mvn -Dtest=AcpPlanningTest test` com Java 25. O agente de teste
+determina a resposta e permite verificar a aprovação obrigatória, a rejeição
+de agentes desconhecidos e a rejeição de texto após o objeto JSON.
+Para testar um agente real, use o procedimento no [README](../../README.md#planejamento-via-acp).
+O teste controlado não mede a qualidade do plano, a frequência de respostas
+fora do formato ou a latência de um modelo real.

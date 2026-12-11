@@ -17,12 +17,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 @ApplicationScoped
 class Planning {
+    static final String PLAN_RULES = """
+            Transforme a intenção em um plano de desenvolvimento. Use só os IDs de agentes listados.
+            Use identificadores únicos e declare dependências por ID. Produza no máximo 12 tarefas.
+            AgentId é somente o identificador, nunca um comando. Cada tarefa tem seu próprio workspace.
+            """;
+
     public interface Planner {
-        @SystemMessage("""
-                Transforme a intenção em um plano de desenvolvimento. Use só os IDs de agentes listados.
-                Use identificadores únicos e declare dependências por ID. Produza no máximo 12 tarefas.
-                AgentId é somente o identificador, nunca um comando. Cada tarefa tem seu próprio workspace.
-                """)
+        @SystemMessage(PLAN_RULES)
         Plan plan(String request);
     }
 
@@ -41,25 +43,31 @@ class Planning {
     private final LabConfig config;
     private final AgentRegistry registry;
     private final Orchestrator orchestrator;
+    private final AcpPlanner acpPlanner;
     private final Semaphore slots = new Semaphore(2);
 
-    Planning(Instance<ChatModel> models, LabConfig config, AgentRegistry registry, Orchestrator orchestrator) {
+    Planning(Instance<ChatModel> models, LabConfig config, AgentRegistry registry, Orchestrator orchestrator,
+             AcpPlanner acpPlanner) {
         this.models = models;
         this.config = config;
         this.registry = registry;
         this.orchestrator = orchestrator;
+        this.acpPlanner = acpPlanner;
     }
 
     Orchestrator.Run plan(String intention) {
         if (!PlanValidator.validText(intention, 4000)) {
             throw new IllegalArgumentException("Informe uma intenção de até 4000 caracteres.");
         }
-        acquire();
+        var planningAgent = config.planningAgent();
+        acquire(planningAgent.isPresent() || config.llmEnabled());
         try {
-            var planner = AiServices.create(Planner.class, models.get());
             String agents = registry.summaries().stream()
                     .map(agent -> agent.id() + " — " + agent.description()).toList().toString();
-            var plan = planner.plan("Agentes: " + agents + "\nIntenção: " + intention);
+            String request = "Agentes: " + agents + "\nIntenção: " + intention;
+            var plan = planningAgent.isPresent()
+                    ? acpPlanner.plan(planningAgent.get(), request)
+                    : AiServices.create(Planner.class, models.get()).plan(request);
             return orchestrator.submit(plan, "planned", true);
         } finally {
             slots.release();
@@ -68,7 +76,7 @@ class Planning {
 
     TrialResult delegate(Plan plan) {
         var validated = PlanValidator.validate(plan, registry.agents().keySet());
-        acquire();
+        acquire(config.llmEnabled());
         var tool = new DelegationTool(validated);
         try {
             var service = AiServices.builder(ToolTrial.class)
@@ -83,12 +91,12 @@ class Planning {
         }
     }
 
-    private void acquire() {
-        if (!config.llmEnabled()) {
+    private void acquire(boolean enabled) {
+        if (!enabled) {
             throw new ServiceUnavailableException("LLM do coordenador desabilitada.");
         }
         if (!slots.tryAcquire()) {
-            throw new ClientErrorException("Limite de chamadas ao modelo atingido.", 429);
+            throw new ClientErrorException("Limite de chamadas de planejamento ou delegação atingido.", 429);
         }
     }
 
