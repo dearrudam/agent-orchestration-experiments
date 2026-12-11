@@ -55,19 +55,31 @@ class Planning {
         this.acpPlanner = acpPlanner;
     }
 
-    Orchestrator.Run plan(String intention) {
+    Orchestrator.Run plan(String intention, List<Plan.Repository> repositories) {
         if (!PlanValidator.validText(intention, 4000)) {
             throw new IllegalArgumentException("Informe uma intenção de até 4000 caracteres.");
         }
+        var authorizedRepositories = PlanValidator.validateRepositories(repositories);
         var planningAgent = config.planningAgent();
         acquire(planningAgent.isPresent() || config.llmEnabled());
         try {
             String agents = registry.summaries().stream()
                     .map(agent -> agent.id() + " — " + agent.description()).toList().toString();
-            String request = "Agentes: " + agents + "\nIntenção: " + intention;
-            var plan = planningAgent.isPresent()
-                    ? acpPlanner.plan(planningAgent.get(), request)
+            String repositoriesText = authorizedRepositories.stream()
+                    .map(repository -> repository.id() + " — "
+                            + (repository.description().isBlank() ? "sem descrição" : repository.description())
+                            + " — ref " + repository.ref()).toList().toString();
+            String request = "Agentes: " + agents + "\nRepositórios autorizados: " + repositoriesText
+                    + "\nIntenção: " + intention;
+            if (!authorizedRepositories.isEmpty()) {
+                request += "\nUse somente os IDs de repositórios autorizados no campo repository das tarefas."
+                        + " Toda tarefa precisa declarar um repositório.";
+            }
+            var generated = planningAgent.isPresent()
+                    ? acpPlanner.plan(planningAgent.get(), request, !authorizedRepositories.isEmpty())
                     : AiServices.create(Planner.class, models.get()).plan(request);
+            var plan = generated == null ? null
+                    : new Plan(generated.goal(), generated.tasks(), authorizedRepositories);
             return orchestrator.submit(plan, "planned", true);
         } finally {
             slots.release();

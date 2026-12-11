@@ -13,6 +13,7 @@ final class PlanValidator {
                 || plan.tasks().isEmpty() || plan.tasks().size() > 12) {
             throw new IllegalArgumentException("Informe um objetivo e de 1 a 12 tarefas.");
         }
+        var repositories = validateRepositories(plan.repositories());
         var tasks = new LinkedHashMap<String, Plan.Task>();
         for (var task : plan.tasks()) {
             if (task == null || task.id() == null || !task.id().matches("[a-zA-Z0-9_-]{1,40}")
@@ -20,12 +21,23 @@ final class PlanValidator {
                     || !agents.contains(task.agentId()) || tasks.containsKey(task.id())) {
                 throw new IllegalArgumentException("Tarefa com ID, agente ou instrução inválidos ou ID repetido.");
             }
+            String selectedRepository = task.repository();
+            if (selectedRepository == null && repositories.size() == 1) {
+                selectedRepository = repositories.getFirst().id();
+            }
+            if (selectedRepository == null && !repositories.isEmpty()) {
+                throw new IllegalArgumentException("Tarefa " + task.id() + " não declarou repositório.");
+            }
+            final String repository = selectedRepository;
+            if (repository != null && repositories.stream().noneMatch(candidate -> candidate.id().equals(repository))) {
+                throw new IllegalArgumentException("Repositório desconhecido na tarefa " + task.id());
+            }
             var deps = new HashSet<>(task.dependsOn());
             if (deps.contains(null) || deps.size() != task.dependsOn().size()) {
                 throw new IllegalArgumentException("Dependências ausentes ou repetidas em " + task.id());
             }
             tasks.put(task.id(), new Plan.Task(task.id(), task.agentId(), task.instruction(),
-                    List.copyOf(task.dependsOn()), task.approvalRequired()));
+                    List.copyOf(task.dependsOn()), task.approvalRequired(), repository));
         }
         var visited = new HashSet<String>();
         while (visited.size() < tasks.size()) {
@@ -39,7 +51,31 @@ final class PlanValidator {
                 throw new IllegalArgumentException("O plano contém um ciclo ou dependência inexistente.");
             }
         }
-        return new Plan(plan.goal(), List.copyOf(tasks.values()));
+        return new Plan(plan.goal(), List.copyOf(tasks.values()), repositories);
+    }
+
+    static List<Plan.Repository> validateRepositories(List<Plan.Repository> repositories) {
+        if (repositories == null || repositories.isEmpty()) {
+            return List.of();
+        }
+        if (repositories.size() > 8) {
+            throw new IllegalArgumentException("Informe no máximo 8 repositórios.");
+        }
+        var validated = new LinkedHashMap<String, Plan.Repository>();
+        for (var repository : repositories) {
+            if (repository == null || repository.id() == null
+                    || !repository.id().matches("[a-zA-Z0-9_-]{1,40}")
+                    || !validText(repository.location(), 1000)
+                    || repository.description().length() > 500
+                    || repository.ref() == null || repository.ref().isBlank()
+                    || repository.ref().length() > 200 || repository.ref().chars().anyMatch(Character::isWhitespace)) {
+                throw new IllegalArgumentException("Repositório com ID, localização ou referência inválidos.");
+            }
+            if (validated.put(repository.id(), repository) != null) {
+                throw new IllegalArgumentException("ID de repositório repetido: " + repository.id());
+            }
+        }
+        return List.copyOf(validated.values());
     }
 
     static boolean validText(String text, int limit) {

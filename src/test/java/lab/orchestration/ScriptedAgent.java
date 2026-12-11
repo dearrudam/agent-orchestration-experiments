@@ -50,6 +50,21 @@ public final class ScriptedAgent {
                     if (text.contains("FAIL_TASK")) {
                         return Mono.just(new PromptResponse(StopReason.REFUSAL));
                     }
+                    if (text.contains("WRITE_REPO_FILE")) {
+                        try {
+                            Files.writeString(Path.of("git-artifact.txt"), "artifact-42\n");
+                        } catch (IOException error) {
+                            throw new UncheckedIOException(error);
+                        }
+                        return context.sendMessage("WRITE_REPO_FILE concluído\n" + text)
+                                .thenReturn(new PromptResponse(StopReason.END_TURN));
+                    }
+                    if (text.contains("VERIFY_REPO_FILE")) {
+                        boolean present = Files.isRegularFile(Path.of("git-artifact.txt"));
+                        var message = context.sendMessage((present ? "ARTIFACT_PRESENT" : "ARTIFACT_MISSING")
+                                + "\n" + text);
+                        return message.thenReturn(new PromptResponse(present ? StopReason.END_TURN : StopReason.REFUSAL));
+                    }
                     if (text.contains("WRITE_FIXTURE")) {
                         try {
                             Files.writeString(Path.of("demo.txt"), "ACP-42\n");

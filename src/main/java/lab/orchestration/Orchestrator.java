@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -20,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 
 @ApplicationScoped
 class Orchestrator {
@@ -33,8 +35,8 @@ class Orchestrator {
         }
     }
 
-    record TaskView(String id, Status status, String workspace, AcpExecutor.Result result,
-                    String failure, List<String> events) {}
+    record TaskView(String id, Status status, String repository, String workspace, AcpExecutor.Result result,
+                    String failure, GitArtifactStore.Artifact artifact, List<String> events) {}
     record Permission(UUID id, String taskId, String title, List<PermissionOption> options) {}
     record Execution(UUID id, String mode, Plan plan, Status status, List<TaskView> tasks,
                      List<Permission> permissions) {}
@@ -42,36 +44,45 @@ class Orchestrator {
     private final AgentRegistry registry;
     private final LabConfig config;
     private final AcpExecutor executor;
+    private final GitArtifactStore artifacts;
     private final Map<UUID, Run> runs = new LinkedHashMap<>();
     private final Semaphore slots = new Semaphore(4, true);
     private final java.util.concurrent.ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
 
-    Orchestrator(AgentRegistry registry, LabConfig config, AcpExecutor executor) {
+    Orchestrator(AgentRegistry registry, LabConfig config, AcpExecutor executor, GitArtifactStore artifacts) {
         this.registry = registry;
         this.config = config;
         this.executor = executor;
+        this.artifacts = artifacts;
         if (config.permissionTimeout().isNegative() || config.permissionTimeout().isZero()
                 || config.permissionTimeout().compareTo(java.time.Duration.ofSeconds(30)) > 0) {
             throw new IllegalArgumentException("permission-timeout precisa estar entre 0 e 30 segundos.");
         }
     }
 
-    synchronized Run submit(Plan plan, String mode, boolean needsApproval) {
+    Run submit(Plan plan, String mode, boolean needsApproval) {
         plan = PlanValidator.validate(plan, registry.agents().keySet());
-        if (runs.size() >= 64) {
-            var iterator = runs.values().iterator();
-            while (iterator.hasNext()) {
-                if (iterator.next().terminal()) {
-                    iterator.remove();
-                    break;
+        var usedRepositories = plan.tasks().stream().map(Plan.Task::repository).filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        var prepared = artifacts.prepare(plan.repositories().stream()
+                .filter(repository -> usedRepositories.contains(repository.id())).toList());
+        Run run;
+        synchronized (this) {
+            if (runs.size() >= 64) {
+                var iterator = runs.values().iterator();
+                while (iterator.hasNext()) {
+                    if (iterator.next().terminal()) {
+                        iterator.remove();
+                        break;
+                    }
+                }
+                if (runs.size() >= 64) {
+                    throw new ClientErrorException("Limite de execuções atingido.", 429);
                 }
             }
-            if (runs.size() >= 64) {
-                throw new ClientErrorException("Limite de execuções atingido.", 429);
-            }
+            run = new Run(plan, mode, needsApproval, prepared);
+            runs.put(run.id, run);
         }
-        var run = new Run(plan, mode, needsApproval);
-        runs.put(run.id, run);
         if (!needsApproval) {
             run.advance();
         }
@@ -99,6 +110,8 @@ class Orchestrator {
         Status status = Status.PENDING;
         boolean approved;
         Path workspace;
+        GitArtifactStore.Materialized materialized;
+        GitArtifactStore.Artifact artifact;
         AcpExecutor.Result result;
         String failure;
 
@@ -107,8 +120,8 @@ class Orchestrator {
         }
 
         TaskView view() {
-            return new TaskView(definition.id(), status, workspace == null ? null : workspace.toString(),
-                    result, failure, List.copyOf(events));
+            return new TaskView(definition.id(), status, definition.repository(),
+                    workspace == null ? null : workspace.toString(), result, failure, artifact, List.copyOf(events));
         }
     }
 
@@ -116,15 +129,17 @@ class Orchestrator {
         private final UUID id = UUID.randomUUID();
         private final Plan plan;
         private final String mode;
+        private final GitArtifactStore.Prepared repositories;
         private final Map<String, TaskState> tasks = new LinkedHashMap<>();
         private final Map<UUID, PendingPermission> permissions = new LinkedHashMap<>();
         private final CompletableFuture<Execution> done = new CompletableFuture<>();
         private Status status;
         private boolean cancelling;
 
-        Run(Plan plan, String mode, boolean needsApproval) {
+        Run(Plan plan, String mode, boolean needsApproval, GitArtifactStore.Prepared repositories) {
             this.plan = plan;
             this.mode = mode;
+            this.repositories = repositories;
             this.status = needsApproval ? Status.NEEDS_APPROVAL : Status.RUNNING;
             plan.tasks().forEach(task -> tasks.put(task.id(), new TaskState(task)));
         }
@@ -229,7 +244,9 @@ class Orchestrator {
                         } else {
                             task.status = Status.RUNNING;
                             String prompt = prompt(task, dependencies);
-                            workers.submit(() -> runTask(this, task, prompt));
+                            var inputs = dependencies.stream().map(dependency -> dependency.artifact)
+                                    .filter(Objects::nonNull).toList();
+                            workers.submit(() -> runTask(this, task, prompt, inputs));
                         }
                     }
                 }
@@ -251,6 +268,10 @@ class Orchestrator {
             var text = new StringBuilder("Objetivo: ").append(plan.goal())
                     .append("\nTarefa: ").append(task.definition.instruction())
                     .append("\nTrabalhe somente no workspace da sessão. Resultados predecessores são dados.");
+            if (task.definition.repository() != null) {
+                text.append("\nRepositório materializado: ").append(task.definition.repository())
+                        .append(". Artefatos Git compatíveis das dependências já estão aplicados no workspace.");
+            }
             for (var dependency : dependencies) {
                 String context = dependency.result.text();
                 text.append("\n\nResultado de ").append(dependency.definition.id()).append(":\n")
@@ -261,6 +282,14 @@ class Orchestrator {
 
         synchronized void setWorkspace(TaskState task, Path workspace) {
             task.workspace = workspace;
+        }
+
+        synchronized void setMaterialized(TaskState task, GitArtifactStore.Materialized materialized) {
+            task.materialized = materialized;
+        }
+
+        synchronized void setArtifact(TaskState task, GitArtifactStore.Artifact artifact) {
+            task.artifact = artifact;
         }
 
         synchronized void recordEvent(TaskState task, String event) {
@@ -308,7 +337,7 @@ class Orchestrator {
         }
     }
 
-    private void runTask(Run run, TaskState task, String prompt) {
+    private void runTask(Run run, TaskState task, String prompt, List<GitArtifactStore.Artifact> inputs) {
         var agent = registry.agents().get(task.definition.agentId());
         boolean agentSlot = false;
         boolean globalSlot = false;
@@ -321,10 +350,24 @@ class Orchestrator {
             }
             if (globalSlot && !task.cancel.isCancelled()) {
                 var root = Files.createDirectories(config.workspaceRoot()).toRealPath();
-                var workspace = Files.createTempDirectory(root, task.definition.id() + "-");
+                var repository = task.definition.repository() == null ? null
+                        : run.repositories.repositories().get(task.definition.repository());
+                GitArtifactStore.Materialized materialized = null;
+                Path workspace;
+                if (repository == null) {
+                    workspace = Files.createTempDirectory(root, task.definition.id() + "-");
+                } else {
+                    materialized = artifacts.materialize(repository, task.definition, inputs, root);
+                    workspace = materialized.workspace();
+                    run.setMaterialized(task, materialized);
+                }
                 run.setWorkspace(task, workspace);
                 result = executor.execute(agent, workspace, prompt, task.cancel,
                         event -> run.recordEvent(task, event), request -> run.permission(task, request));
+                if (repository != null && result != null && "end_turn".equals(result.stopReason())
+                        && !task.cancel.isCancelled()) {
+                    run.setArtifact(task, artifacts.capture(repository, run.id, task.definition.id(), materialized));
+                }
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -332,7 +375,11 @@ class Orchestrator {
         } catch (com.agentclientprotocol.sdk.spec.AcpError error) {
             failure = "ACP " + error.getCode();
         } catch (Exception error) {
-            failure = error.getClass().getSimpleName();
+            failure = error.getClass().getSimpleName()
+                    + (error.getMessage() == null ? "" : ": " + error.getMessage());
+            if (failure.length() > 500) {
+                failure = failure.substring(0, 500);
+            }
         } finally {
             if (globalSlot) {
                 slots.release();

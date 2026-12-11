@@ -39,3 +39,8 @@ de agentes desconhecidos e a rejeição de texto após o objeto JSON.
 Para testar um agente real, use o procedimento no [README](../../README.md#planejamento-via-acp).
 O teste controlado não mede a qualidade do plano, a frequência de respostas
 fora do formato ou a latência de um modelo real.
+
+## 10 · Handoff Git entre tarefas
+
+Hipótese: uma tarefa dependente pode trabalhar sobre os arquivos reais produzidos no mesmo repositório sem abandonar workspaces isolados. O teste controlado cria um repositório Git local, submete duas tarefas encadeadas e verifica que o commit da primeira vira o SHA de entrada da segunda. Execute `mvn -Dtest=LabTest#gitRepositoriesMaterializeDependencyArtifactsInDependentWorktree test` com Java 25.
+O teste usa agentes simulados e repositório local. Conflitos de merge, repositórios remotos autenticados, múltiplos repositórios, artefatos grandes e políticas de limpeza ainda dependem de experimentos adicionais.

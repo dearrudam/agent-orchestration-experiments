@@ -12,6 +12,7 @@ import java.util.Optional;
 @ConfigMapping(prefix = "orchestration")
 interface LabConfig {
     Path workspaceRoot();
+    @WithDefault("repository-cache") Path repositoryCacheRoot();
     Duration permissionTimeout();
     boolean llmEnabled();
     Optional<String> planningAgent();

@@ -28,7 +28,7 @@ class AcpPlanner {
         this.mapper = mapper;
     }
 
-    Plan plan(String agentId, String request) {
+    Plan plan(String agentId, String request, boolean useRepositories) {
         var agent = registry.agents().get(agentId);
         if (agent == null) {
             throw new ServiceUnavailableException("Agente ACP de planejamento fora do registro.");
@@ -39,12 +39,15 @@ class AcpPlanner {
         try {
             var root = Files.createDirectories(config.workspaceRoot()).toRealPath();
             var workspace = Files.createTempDirectory(root, "planner-");
+            String repositoryRule = useRepositories
+                    ? " Use repository com um dos IDs autorizados em toda tarefa."
+                    : " Use repository como null quando não houver repositório associado.";
             var result = executor.execute(agent, workspace, Planning.PLAN_RULES + """
                     Apenas planeje. Não execute tarefas, não use ferramentas e não altere arquivos.
                     Responda com um único objeto JSON, sem Markdown, com esta estrutura:
                     {"goal":"objetivo","tasks":[{"id":"task-1","agentId":"id-do-agente",
-                    "instruction":"instrução","dependsOn":[],"approvalRequired":false}]}
-                    """ + request, new CancellationSignal(), event -> {},
+                    "instruction":"instrução","dependsOn":[],"approvalRequired":false,"repository":null}]}
+                    """ + repositoryRule + "\n" + request, new CancellationSignal(), event -> {},
                     permission -> new RequestPermissionResponse(new PermissionCancelled()));
             if (!"end_turn".equals(result.stopReason())) {
                 throw new ServerErrorException("O agente ACP não concluiu o planejamento.", 502);

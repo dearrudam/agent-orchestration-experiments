@@ -20,8 +20,9 @@ import java.util.UUID;
 @Produces(MediaType.APPLICATION_JSON)
 @RunOnVirtualThread
 public class LabResource {
-    public record Direct(String agentId, String instruction) {}
-    public record Intention(String intention) {}
+    public record Direct(String agentId, String instruction, String repository,
+                         List<Plan.Repository> repositories) {}
+    public record Intention(String intention, List<Plan.Repository> repositories) {}
     public record Decision(Boolean approved) {}
     public record PermissionDecision(String optionId) {}
 
@@ -56,7 +57,8 @@ public class LabResource {
     @POST
     @Path("/intentions")
     public Response planned(Intention request) {
-        return accepted(planning.plan(request == null ? null : request.intention()));
+        return accepted(planning.plan(request == null ? null : request.intention(),
+                request == null ? null : request.repositories()));
     }
 
     @POST
@@ -121,6 +123,6 @@ public class LabResource {
             throw new IllegalArgumentException("Informe agente e instrução.");
         }
         return new Plan("Delegação direta", List.of(new Plan.Task("direct", request.agentId(),
-                request.instruction(), List.of(), false)));
+                request.instruction(), List.of(), false, request.repository())), request.repositories());
     }
 }

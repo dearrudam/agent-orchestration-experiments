@@ -8,13 +8,15 @@ flowchart TD
     Planner --> Coordinator
     Coordinator --> State["Plano e execução em memória"]
     Coordinator --> Registry["Registro de agentes"]
+    Coordinator --> Git["Cache e artefatos Git"]
     Coordinator --> Acp["Cliente ACP síncrono"]
+    Git --> Worktree["Worktree da tarefa"]
     Acp --> Agent["Subprocesso do agente"]
 ```
 
 O registro associa identificadores a perfis explícitos. O planejador recebe descrições dos agentes, devolve um objeto `Plan` e o coordenador valida grafo e agentes. O experimento com ferramenta libera uma delegação por requisição, usando uma tarefa e um agente já selecionados pelo operador. Chamadas adicionais recebem uma resposta sem disparar ACP.
 
-O scheduler inicia tarefas quando seus predecessores terminam com sucesso. Tarefas elegíveis usam Virtual Threads, com limites por agente e globais. Cada sessão pertence a um único agente, em um workspace próprio. Os resultados predecessores seguem como texto delimitado no prompt. Este laboratório permite verificar os arquivos no workspace de origem. A transferência de artefatos por Git permanece como hipótese de uma etapa posterior.
+O scheduler inicia tarefas quando seus predecessores terminam com sucesso. Tarefas elegíveis usam Virtual Threads, com limites por agente e globais. Cada sessão pertence a um único agente, em um workspace próprio. Os resultados predecessores seguem como texto delimitado no prompt. Quando o operador informa repositórios, a submissão atualiza um cache bare local, fixa o SHA base e materializa worktrees destacados. O resultado bem-sucedido de cada tarefa é commitado em uma referência própria da execução e dependentes recebem esses commits materializados. Tarefas sem repositório mantêm o comportamento anterior, baseado em diretório vazio e texto.
 
 ```mermaid
 sequenceDiagram

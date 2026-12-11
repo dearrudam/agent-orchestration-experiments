@@ -1,4 +1,5 @@
 /target/
 /workspaces/
+/repository-cache/
 .env
 *.local.properties

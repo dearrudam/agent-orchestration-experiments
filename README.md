@@ -4,7 +4,7 @@ POC para comparar um coordenador determinístico com um coordenador que usa uma 
 
 ## Executar os testes
 
-1. Instale o JDK 25 e o Maven 3.9.11. Se houver mais de um JDK instalado, aponte `JAVA_HOME` para o JDK 25. Confirme com `java -version` e `mvn -version`. A saída dos dois comandos deve indicar Java 25.
+1. Instale o JDK 25, o Maven 3.9.11 e o Git. Se houver mais de um JDK instalado, aponte `JAVA_HOME` para o JDK 25. Confirme com `java -version`, `mvn -version` e `git --version`. As saídas dos dois primeiros comandos devem indicar Java 25.
 2. Para testar a versão do PR, clone a branch e entre na raiz do projeto, onde está o `pom.xml`.
 
    ```sh
@@ -18,7 +18,7 @@ POC para comparar um coordenador determinístico com um coordenador que usa uma 
    mvn verify
    ```
 
-   A saída esperada inclui `Tests run: 8, Failures: 0, Errors: 0, Skipped: 0` e `BUILD SUCCESS`. Os relatórios ficam em `target/surefire-reports/` e os workspaces dos testes em `target/test-workspaces/`.
+   A saída esperada inclui `Tests run: 11, Failures: 0, Errors: 0, Skipped: 0` e `BUILD SUCCESS`. Os relatórios ficam em `target/surefire-reports/` e os workspaces dos testes em `target/test-workspaces/`.
 
 O Quarkus Test inicia a aplicação para os testes HTTP. O perfil da suíte configura um modelo roteirizado e agentes ACP simulados em subprocessos Java. A suíte roda sem iniciar `quarkus:dev`, instalar os CLIs do Devin e do Codex ou configurar credenciais de LLM.
 
@@ -57,9 +57,9 @@ Envie JSON aos endpoints POST. A consulta da execução devolve o plano, tarefas
 | Método e rota sob `/lab` | Corpo e efeito |
 |---|---|
 | GET `/agents` | Lista agentes configurados e limites |
-| POST `/direct` | `{"agentId":"devin","instruction":"..."}` e inicia uma tarefa |
-| POST `/plans` | Plano explícito com `goal` e `tasks` |
-| POST `/intentions` | `{"intention":"..."}` e aguarda aprovação do plano gerado |
+| POST `/direct` | `{"agentId":"devin","instruction":"..."}`; aceita `repository` e `repositories` opcionais |
+| POST `/plans` | Plano explícito com `goal`, `tasks` e `repositories` opcionais |
+| POST `/intentions` | `{"intention":"..."}` e `repositories` autorizados opcionais; aguarda aprovação do plano gerado |
 | POST `/tool-trials` | Mesmo corpo de `/direct` e responde ao finalizar a comparação via ferramenta |
 | GET `/executions/{id}` | Consulta a execução |
 | POST `/executions/{id}/decision` | `{"approved":true}` para aprovar ou `false` para rejeitar o plano gerado |
@@ -76,6 +76,31 @@ curl -fsS http://127.0.0.1:8080/lab/executions/ID/tasks/verification/decision \
 ```
 
 A POC conserva estado em memória e retém até 64 execuções. Um reinício descarta esse estado. Os diretórios de execução permanecem disponíveis para inspeção. Há quatro slots globais e até quatro por agente, com uma tentativa por tarefa. Uma dependência rejeitada ou com falha marca as tarefas dela dependentes como `SKIPPED`. Aprovações de governança registram estado sem abrir uma sessão ACP. Solicitações operacionais expiram e são canceladas se ficarem sem decisão. Na comparação via ferramenta, solicitações operacionais são canceladas, pois a chamada HTTP espera a conclusão.
+
+## Repositórios e handoff Git
+
+Os endpoints podem receber uma lista opcional `repositories`. Ela é o contexto autorizado da execução: o planejador pode referenciar os IDs, mas não escolhe as localizações. Cada item contém `id`, `location`, `ref` opcional e `description` opcional. `location` pode ser um diretório Git local ou uma URL remota acessível sem autenticação interativa. Alterações não commitadas do diretório de origem não entram na execução.
+
+Tarefas declaram `repository` com um desses IDs. Se houver exatamente um repositório e a tarefa não declarar um, o validador associa esse repositório; com vários repositórios, a omissão é rejeitada. Quando nenhum repositório é autorizado, as tarefas continuam usando um diretório temporário vazio e recebem contexto apenas como texto.
+
+```json
+{
+  "goal": "Implementar e revisar uma alteração",
+  "repositories": [
+    {"id":"demo","location":"/caminho/autorizado/demo","ref":"main","description":"Projeto de demonstração"}
+  ],
+  "tasks": [
+    {"id":"implementation","agentId":"codex","repository":"demo","instruction":"Implemente a mudança.","dependsOn":[]},
+    {"id":"review","agentId":"devin","repository":"demo","instruction":"Revise a mudança.","dependsOn":["implementation"],"approvalRequired":true}
+  ]
+}
+```
+
+Na submissão, o orquestrador cria ou atualiza um repositório `bare` sob `repository-cache/` para cada repositório usado pelo plano, faz `fetch` uma vez e resolve `ref` para um SHA fixo. Não há `pull` a cada tarefa. Para cada tarefa com repositório, ele cria um worktree destacado. Uma tarefa sem dependências começa do SHA base; uma dependente começa do commit produzido pela predecessora. Com múltiplas dependências no mesmo repositório, os commits são mesclados na ordem declarada; um conflito falha a tarefa antes de chamar o agente.
+
+Ao terminar com `end_turn`, o orquestrador executa `git add -A` e cria um commit controlado no worktree. A referência fica em `refs/orchestration/<execução>/<repositório>/<tarefa>`. Sem alterações, a referência aponta para o SHA de entrada. O resultado JSON expõe `artifact.inputCommit`, `artifact.commit` e `artifact.ref`.
+
+Arquivos ignorados pelo `.gitignore` não são capturados nos commits de handoff. O cache compartilha objetos Git e evita clones completos por tarefa, mas os checkouts ainda têm custo de disco. Worktrees e refs são preservados para inspeção nesta POC; não há coleta automática. O fetch acontece sincronamente na submissão e o processo usa `GIT_TERMINAL_PROMPT=0`, portanto credenciais interativas não são solicitadas. Não há push para o remoto nem transferência automática de commits entre repositórios diferentes.
 
 [A arquitetura](docs/architecture.md) · [Procedimentos](docs/experiments/README.md) · [Matriz de viabilidade](docs/technical-feasibility.md)
 
