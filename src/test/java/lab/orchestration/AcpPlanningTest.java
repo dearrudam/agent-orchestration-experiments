@@ -4,6 +4,8 @@ import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Path;
+
 import java.util.Map;
 
 import static io.restassured.RestAssured.given;
@@ -29,6 +31,17 @@ class AcpPlanningTest {
                 .body("status", is("NEEDS_APPROVAL"))
                 .body("tasks[0].id", is("write"))
                 .body("tasks[0].status", is("PENDING"));
+    }
+
+    @Test
+    void plannerReceivesSingleRepositoryAsWorktree() throws Exception {
+        Path repository = LabTest.gitRepository();
+        given().contentType("application/json").body("""
+                {"intention":"PLANNER_EXPECT_REPO_FILE","repositories":[
+                  {"id":"demo","location":"%s","ref":"main"}]}
+                """.formatted(repository)).post("/lab/intentions").then().statusCode(202)
+                .body("status", is("NEEDS_APPROVAL"))
+                .body("tasks[0].repository", is("demo"));
     }
 
     @Test

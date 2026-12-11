@@ -1,5 +1,16 @@
 package lab.orchestration;
 
+import com.agentclientprotocol.sdk.spec.AcpSchema.ConfigOptionUpdate;
+import com.agentclientprotocol.sdk.spec.AcpSchema.SessionConfigSelect;
+import com.agentclientprotocol.sdk.spec.AcpSchema.SessionConfigSelectOption;
+import com.agentclientprotocol.sdk.spec.AcpSchema.TextContent;
+import com.agentclientprotocol.sdk.spec.AcpSchema.UngroupedSelectOptions;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCall;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCallContentBlock;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCallLocation;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCallStatus;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolKind;
+import com.agentclientprotocol.sdk.spec.AcpSchema.UsageUpdate;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
@@ -45,9 +56,62 @@ class LabTest {
     void directDelegationProducesFileAndAcpEvidence() throws Exception {
         String id = direct("WRITE_FIXTURE");
         var result = waitFor(id, r -> hasStatus(r, "COMPLETED"));
-        result.then().body("tasks[0].result.protocolVersion", is(1))
-                .body("tasks[0].events", hasItem("AgentMessageChunk"));
+        result.then().body("tasks[0].result.protocolVersion", is(1));
+        List<Map<String, Object>> events = result.jsonPath().getList("tasks[0].events");
+        assertEquals(0, (int) result.path("tasks[0].eventsOmitted"));
+        assertTrue(events.stream().anyMatch(event -> "initialized".equals(event.get("type"))));
+        assertTrue(events.stream().anyMatch(event -> "session_created".equals(event.get("type"))));
+        var message = events.stream()
+                .filter(event -> "agent_message_chunk".equals(event.get("type")))
+                .findFirst().orElseThrow();
+        assertEquals(result.path("tasks[0].result.sessionId"), message.get("sessionId"));
+        assertNotNull(message.get("timestamp"));
+        @SuppressWarnings("unchecked")
+        var details = (Map<String, Object>) message.get("details");
+        assertEquals("text", details.get("contentType"));
+        assertTrue(String.valueOf(details.get("text")).contains("ACP-42"));
         assertEquals("ACP-42\n", Files.readString(Path.of(result.path("tasks[0].workspace"), "demo.txt")));
+        Path eventLog = Path.of(result.path("tasks[0].workspace"), ".orchestration", "events.jsonl");
+        assertTrue(Files.isRegularFile(eventLog));
+        List<String> lines = Files.readAllLines(eventLog);
+        assertTrue(lines.stream().anyMatch(line -> line.contains("\"type\":\"orchestrator_lifecycle\"")
+                && line.contains("\"lifecycle\":\"session_created\"")));
+        assertTrue(lines.stream().anyMatch(line -> line.contains("\"type\":\"acp_session_update\"")
+                && line.contains("\"sessionUpdate\":\"agent_message_chunk\"")
+                && line.contains("ACP-42")));
+    }
+
+    @Test
+    void sessionEventsExposeToolAndUsageDetails() {
+        var tool = AcpEventFactory.session("session-1", new ToolCall(null, "tool-1", "Executar printf",
+                "shell", ToolKind.EXECUTE, ToolCallStatus.IN_PROGRESS,
+                List.of(new ToolCallContentBlock(null, new TextContent("saída do comando"))),
+                List.of(new ToolCallLocation("/tmp/demo.txt", 3)),
+                Map.of("command", "printf demo"), null, null));
+        assertEquals("tool_call", tool.type());
+        assertEquals("session-1", tool.sessionId());
+        assertNotNull(tool.timestamp());
+        assertEquals("tool-1", tool.details().get("toolCallId"));
+        assertEquals("Executar printf", tool.details().get("title"));
+        assertEquals("execute", tool.details().get("kind"));
+        assertEquals("in_progress", tool.details().get("status"));
+        assertEquals(List.of("/tmp/demo.txt:3"), tool.details().get("locations"));
+        assertTrue(String.valueOf(tool.details().get("rawInput")).contains("printf demo"));
+        assertTrue(String.valueOf(tool.details().get("content")).contains("saída do comando"));
+        var usage = AcpEventFactory.session("session-1", new UsageUpdate(12L, 100L));
+        assertEquals("usage_update", usage.type());
+        assertEquals(12L, usage.details().get("used"));
+        assertEquals(100L, usage.details().get("size"));
+        var select = new SessionConfigSelect("select", "mode", "Session Mode", "Modo da sessão",
+                "mode", "accept-edits", new UngroupedSelectOptions(List.of(
+                        new SessionConfigSelectOption("accept-edits", "Code"))), null);
+        var config = AcpEventFactory.session("session-1", new ConfigOptionUpdate(List.of(select)));
+        assertEquals("config_option_update", config.type());
+        @SuppressWarnings("unchecked")
+        var options = (List<Map<String, Object>>) config.details().get("options");
+        assertEquals("mode", options.getFirst().get("id"));
+        assertEquals("accept-edits", options.getFirst().get("currentValue"));
+        assertTrue(String.valueOf(options.getFirst().get("choices")).contains("accept-edits"));
     }
 
     @Test
@@ -106,6 +170,85 @@ class LabTest {
         assertTrue(firstRef.startsWith("refs/orchestration/" + id + "/demo/first"));
         assertEquals("seed\n", Files.readString(Path.of(secondWorkspace, "seed.txt")));
         assertEquals("artifact-42\n", Files.readString(Path.of(secondWorkspace, "git-artifact.txt")));
+        assertTrue(Files.isRegularFile(Path.of(firstWorkspace, ".orchestration", "events.jsonl")));
+        assertTrue(Files.isRegularFile(Path.of(secondWorkspace, ".orchestration", "events.jsonl")));
+        String tree = command(Path.of(secondWorkspace), "git", "ls-tree", "-r", "--name-only", "HEAD");
+        assertFalse(tree.lines().anyMatch(line -> line.startsWith(".orchestration/")));
+    }
+
+    @Test
+    void acceptanceFailureTriggersRemediationBeforeReleasingDependency() throws Exception {
+        Path repository = gitRepository();
+        var acceptance = Map.of(
+                "maxAttempts", 2,
+                "checks", List.of(
+                        Map.of("type", "artifact-policy", "requiredPaths", List.of("implementation.txt"),
+                                "forbidPaths", List.of(".orchestration/**")),
+                        Map.of("type", "command", "command", "test -f ready.txt",
+                                "mustPass", true, "timeoutSeconds", 5)));
+        var body = Map.of(
+                "goal", "Verification gate",
+                "repositories", List.of(Map.of(
+                        "id", "demo",
+                        "location", repository.toAbsolutePath().toString(),
+                        "ref", "main")),
+                "tasks", List.of(
+                        Map.of("id", "implementation", "agentId", "codex", "repository", "demo",
+                                "instruction", "IMPLEMENT_WITH_ACCEPTANCE", "dependsOn", List.of(),
+                                "approvalRequired", false, "acceptance", acceptance),
+                        Map.of("id", "dependent", "agentId", "devin", "repository", "demo",
+                                "instruction", "WRITE_FIXTURE", "dependsOn", List.of("implementation"),
+                                "approvalRequired", false)));
+        String id = post("/plans", body).then().statusCode(202).extract().path("id");
+        var result = waitFor(id, r -> hasStatus(r, "COMPLETED"));
+        result.then()
+                .body("tasks.find { it.id == 'implementation' }.status", is("COMPLETED"))
+                .body("tasks.find { it.id == 'implementation' }.verification.status", is("PASSED"))
+                .body("tasks.find { it.id == 'implementation' }.verification.attempts", is(2))
+                .body("tasks.find { it.id == 'implementation' }.verification.results[0].status", is("NOT_CONVERGED"))
+                .body("tasks.find { it.id == 'implementation' }.verification.results[1].status", is("PASSED"))
+                .body("tasks.find { it.id == 'dependent' }.status", is("COMPLETED"));
+        List<Map<String, Object>> events = result.jsonPath().getList("tasks.find { it.id == 'implementation' }.events");
+        assertTrue(events.stream().anyMatch(event -> "verification_completed".equals(event.get("type"))));
+        assertTrue(events.stream().anyMatch(event -> "remediation_started".equals(event.get("type"))));
+        String dependentWorkspace = result.path("tasks.find { it.id == 'dependent' }.workspace");
+        assertEquals("ready\n", Files.readString(Path.of(dependentWorkspace, "ready.txt")));
+    }
+
+    @Test
+    void exhaustedAcceptanceMarksIncompleteAndSkipsDependency() throws Exception {
+        Path repository = gitRepository();
+        var body = Map.of(
+                "goal", "Verification gate failure",
+                "repositories", List.of(Map.of(
+                        "id", "demo",
+                        "location", repository.toAbsolutePath().toString(),
+                        "ref", "main")),
+                "tasks", List.of(
+                        Map.of("id", "implementation", "agentId", "codex", "repository", "demo",
+                                "instruction", "IMPLEMENT_WITH_ACCEPTANCE", "dependsOn", List.of(),
+                                "approvalRequired", false,
+                                "acceptance", Map.of("maxAttempts", 1,
+                                        "checks", List.of(Map.of("type", "command", "command", "test -f missing.txt",
+                                                "mustPass", true, "timeoutSeconds", 5)))),
+                        Map.of("id", "dependent", "agentId", "devin", "repository", "demo",
+                                "instruction", "WRITE_FIXTURE", "dependsOn", List.of("implementation"),
+                                "approvalRequired", false)));
+        String id = post("/plans", body).then().statusCode(202).extract().path("id");
+        waitFor(id, r -> hasStatus(r, "FAILED")).then()
+                .body("tasks.find { it.id == 'implementation' }.status", is("INCOMPLETE"))
+                .body("tasks.find { it.id == 'implementation' }.verification.status", is("NOT_CONVERGED"))
+                .body("tasks.find { it.id == 'implementation' }.verification.attempts", is(1))
+                .body("tasks.find { it.id == 'dependent' }.status", is("SKIPPED"));
+    }
+
+    @Test
+    void rejectsInvalidAcceptanceCriteria() {
+        post("/plans", """
+                {"goal":"Demo","tasks":[
+                  {"id":"invalid","agentId":"codex","instruction":"WRITE_FIXTURE",
+                   "acceptance":{"maxAttempts":1,"checks":[{"type":"unknown"}]}}]}""")
+                .then().statusCode(400);
     }
 
     @Test
@@ -169,7 +312,7 @@ class LabTest {
                 .body("execution.tasks[0].result.text", containsString("ACP-42"));
     }
 
-    private static Path gitRepository() throws Exception {
+    static Path gitRepository() throws Exception {
         Files.createDirectories(Path.of("target"));
         Path repository = Files.createTempDirectory(Path.of("target"), "git-source-");
         command(repository, "git", "init", "-q", "-b", "main");
@@ -181,7 +324,7 @@ class LabTest {
         return repository;
     }
 
-    private static void command(Path directory, String... command) throws Exception {
+    private static String command(Path directory, String... command) throws Exception {
         var process = new ProcessBuilder(command).directory(directory.toFile())
                 .redirectErrorStream(true).start();
         String output = new String(process.getInputStream().readAllBytes());
@@ -189,6 +332,7 @@ class LabTest {
         if (status != 0) {
             throw new AssertionError(String.join(" ", command) + " failed: " + output);
         }
+        return output;
     }
 
     private static String direct(String instruction) {

@@ -37,7 +37,8 @@ final class PlanValidator {
                 throw new IllegalArgumentException("Dependências ausentes ou repetidas em " + task.id());
             }
             tasks.put(task.id(), new Plan.Task(task.id(), task.agentId(), task.instruction(),
-                    List.copyOf(task.dependsOn()), task.approvalRequired(), repository));
+                    List.copyOf(task.dependsOn()), task.approvalRequired(), repository,
+                    validateAcceptance(task.id(), task.acceptance())));
         }
         var visited = new HashSet<String>();
         while (visited.size() < tasks.size()) {
@@ -76,6 +77,58 @@ final class PlanValidator {
             }
         }
         return List.copyOf(validated.values());
+    }
+
+    private static Plan.Acceptance validateAcceptance(String taskId, Plan.Acceptance acceptance) {
+        if (acceptance == null) {
+            return null;
+        }
+        int attempts = acceptance.maxAttempts() == null ? 1 : acceptance.maxAttempts();
+        if (attempts < 1 || attempts > 5) {
+            throw new IllegalArgumentException("acceptance.maxAttempts inválido em " + taskId);
+        }
+        if (acceptance.checks().isEmpty() || acceptance.checks().size() > 8) {
+            throw new IllegalArgumentException("acceptance.checks deve ter de 1 a 8 verificações em " + taskId);
+        }
+        var checks = new java.util.ArrayList<Plan.Check>();
+        for (var check : acceptance.checks()) {
+            if (check == null || check.type() == null) {
+                throw new IllegalArgumentException("Verificação inválida em " + taskId);
+            }
+            switch (check.type()) {
+                case "command" -> {
+                    if (!validText(check.command(), 1000)
+                            || check.timeoutSeconds() != null && (check.timeoutSeconds() < 1 || check.timeoutSeconds() > 1800)) {
+                        throw new IllegalArgumentException("Verificação command inválida em " + taskId);
+                    }
+                }
+                case "artifact-policy" -> {
+                    boolean gitPolicy = Boolean.TRUE.equals(check.requireCleanGitStatus());
+                    if (check.command() != null || !gitPolicy
+                            && check.requiredPaths().isEmpty() && check.forbidPaths().isEmpty()) {
+                        throw new IllegalArgumentException("Verificação artifact-policy inválida em " + taskId);
+                    }
+                    validatePaths(taskId, check.requiredPaths());
+                    validatePaths(taskId, check.forbidPaths());
+                }
+                default -> throw new IllegalArgumentException("Tipo de verificação desconhecido em " + taskId);
+            }
+            checks.add(new Plan.Check(check.type(), check.command(), check.mustPass(), check.timeoutSeconds(),
+                    check.requireCleanGitStatus(), List.copyOf(check.requiredPaths()), List.copyOf(check.forbidPaths())));
+        }
+        return new Plan.Acceptance(attempts, List.copyOf(checks));
+    }
+
+    private static void validatePaths(String taskId, List<String> paths) {
+        if (paths.size() > 32) {
+            throw new IllegalArgumentException("acceptance com paths demais em " + taskId);
+        }
+        for (String path : paths) {
+            if (path == null || path.isBlank() || path.length() > 200 || path.startsWith("/")
+                    || path.matches("^[A-Za-z]:.*") || List.of(path.split("[/\\\\]")).contains("..")) {
+                throw new IllegalArgumentException("Path de acceptance inválido em " + taskId);
+            }
+        }
     }
 
     static boolean validText(String text, int limit) {

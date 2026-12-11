@@ -18,7 +18,7 @@ POC para comparar um coordenador determinístico com um coordenador que usa uma 
    mvn verify
    ```
 
-   A saída esperada inclui `Tests run: 11, Failures: 0, Errors: 0, Skipped: 0` e `BUILD SUCCESS`. Os relatórios ficam em `target/surefire-reports/` e os workspaces dos testes em `target/test-workspaces/`.
+   A saída esperada inclui `Tests run: 17, Failures: 0, Errors: 0, Skipped: 0` e `BUILD SUCCESS`. Os relatórios ficam em `target/surefire-reports/` e os workspaces dos testes em `target/test-workspaces/`.
 
 O Quarkus Test inicia a aplicação para os testes HTTP. O perfil da suíte configura um modelo roteirizado e agentes ACP simulados em subprocessos Java. A suíte roda sem iniciar `quarkus:dev`, instalar os CLIs do Devin e do Codex ou configurar credenciais de LLM.
 
@@ -52,7 +52,7 @@ A aplicação escuta em loopback e foi projetada para um operador local. Cada ta
 
 ## API HTTP
 
-Envie JSON aos endpoints POST. A consulta da execução devolve o plano, tarefas, resultados, eventos, permissões pendentes e status. As respostas de submissão assíncrona contêm o ID para consulta.
+Envie JSON aos endpoints POST. A consulta da execução devolve o plano, tarefas, resultados, eventos, permissões pendentes e status. As respostas de submissão assíncrona contêm o ID para consulta. Os `events` da API são resumos estruturados com `type`, `sessionId`, `timestamp` e `details`; cada tarefa retém no máximo 64 em memória e informa `eventsOmitted` quando descarta itens mais novos. O histórico completo serializável fica em `<workspace>/.orchestration/events.jsonl`, uma linha JSON por evento. Mensagens e entradas/saídas brutas são resumidas na API, mas o arquivo preserva o payload ACP completo.
 
 | Método e rota sob `/lab` | Corpo e efeito |
 |---|---|
@@ -75,7 +75,34 @@ curl -fsS http://127.0.0.1:8080/lab/executions/ID/tasks/verification/decision \
   -H 'Content-Type: application/json' -d '{"approved":true}'
 ```
 
-A POC conserva estado em memória e retém até 64 execuções. Um reinício descarta esse estado. Os diretórios de execução permanecem disponíveis para inspeção. Há quatro slots globais e até quatro por agente, com uma tentativa por tarefa. Uma dependência rejeitada ou com falha marca as tarefas dela dependentes como `SKIPPED`. Aprovações de governança registram estado sem abrir uma sessão ACP. Solicitações operacionais expiram e são canceladas se ficarem sem decisão. Na comparação via ferramenta, solicitações operacionais são canceladas, pois a chamada HTTP espera a conclusão.
+## Critérios de aceite e remediação
+
+Tarefas podem declarar `acceptance` no plano. Esse campo é agnóstico ao domínio: ele descreve verificações operacionais do artefato, não uma política específica como SDD4J, cobertura ou contratos de API. Verificações `command` executam comandos no artefato materializado; verificações `artifact-policy` validam presença/ausência de caminhos e, opcionalmente, `git status` limpo.
+
+```json
+{
+  "id":"implementation",
+  "agentId":"codex",
+  "repository":"demo",
+  "instruction":"Implemente a mudança.",
+  "dependsOn":[],
+  "acceptance":{
+    "maxAttempts":2,
+    "checks":[
+      {"type":"artifact-policy","requiredPaths":["src/main/java/demo/App.java"],"forbidPaths":[".orchestration/**"]},
+      {"type":"command","command":"./mvnw test","mustPass":true,"timeoutSeconds":600}
+    ]
+  }
+}
+```
+
+Após o turno do agente e a captura do commit, o orquestrador executa as verificações. Em tarefas com repositório, elas rodam em um worktree novo materializado a partir do commit capturado, evitando contaminação por artefatos de build no workspace de implementação. Se todas passarem, a tarefa termina `COMPLETED` e libera dependentes. Se o resultado for `NOT_CONVERGED` e houver tentativa restante, o orquestrador chama o mesmo agente com um prompt de remediação contendo os bloqueadores estruturados. Ao esgotar as tentativas, a tarefa termina `INCOMPLETE`; problemas de verificação terminam `FAILED` ou `BLOCKED`. A consulta expõe `verification.status`, `verification.attempts` e os resultados por tentativa.
+
+`acceptance` é opcional para compatibilidade. Sem ele, o comportamento permanece o anterior: `end_turn` com sucesso significa `COMPLETED`. Por isso, planos que exigem convergência precisam declarar critérios explícitos — texto de instrução sozinho não é um gate.
+
+Os comandos de verificação rodam com os privilégios do processo orquestrador e fora do sandbox do agente. Eles precisam ser tratados como parte confiável do plano aprovado; não cole `acceptance` de fontes não confiáveis sem revisar o comando, seus efeitos colaterais e seus timeouts.
+
+A POC conserva estado em memória e retém até 64 execuções. Um reinício descarta esse estado. Os diretórios de execução permanecem disponíveis para inspeção. Como `events.jsonl` fica dentro do workspace, o agente pode ler, alterar ou apagar esse arquivo; ele é uma trilha de observabilidade, não uma trilha inviolável. O arquivo pode conter instruções, pensamentos, mensagens e entradas/saídas de ferramentas. Em tarefas com repositório, `.orchestration/` é excluído localmente do commit de handoff para não contaminar os artefatos. Há quatro slots globais e até quatro por agente. Sem `acceptance`, uma tarefa mantém uma única tentativa; com `acceptance`, `maxAttempts` pode chegar a cinco. Uma dependência rejeitada, incompleta, bloqueada ou com falha marca as tarefas dela dependentes como `SKIPPED`. Aprovações de governança registram estado sem abrir uma sessão ACP. Solicitações operacionais expiram e são canceladas se ficarem sem decisão. Na comparação via ferramenta, solicitações operacionais são canceladas, pois a chamada HTTP espera a conclusão.
 
 ## Repositórios e handoff Git
 
@@ -122,9 +149,17 @@ modelo oferecido pelo Devin, configure os argumentos do agente como
 inclua a variável em `orchestration.agents.devin.pass-env`.
 Consulte o [comando devin acp](https://docs.devin.ai/pt-BR/cli/reference/commands#devin-acp).
 
-A sessão usa um workspace dedicado e cancela pedidos de permissão. O agente
-deve devolver um único objeto JSON no formato do plano. O coordenador valida
-o grafo e aguarda aprovação antes de executar as tarefas. Para usar o planner
-via ACP, `orchestration.llm-enabled` pode ficar desabilitada. Sem
+A sessão usa um workspace dedicado e cancela pedidos de permissão. Quando a
+intenção autoriza repositórios, o orquestrador materializa esses repositórios
+antes do planejamento: com um repositório, o planner inicia na raiz do
+worktree; com vários, o workspace contém um subworktree por ID. O SHA base é o
+mesmo depois reutilizado pela execução aprovada, evitando divergência entre o
+código inspecionado e o código executado. O planner é instruído a usar o
+worktree somente para leitura e não deve implementar, commitar ou dar push.
+
+O agente deve devolver um único objeto JSON no formato do plano. O coordenador
+valida o grafo e aguarda aprovação antes de executar as tarefas. Para usar o
+planner via ACP, `orchestration.llm-enabled` pode ficar desabilitada. Sem
 `orchestration.planning-agent`, a rota usa o planner LangChain4j existente
-quando a LLM do coordenador está habilitada.
+quando a LLM do coordenador está habilitada. Turnos ACP usam
+`orchestration.acp-prompt-timeout`, com padrão de 60 minutos.

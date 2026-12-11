@@ -38,9 +38,23 @@ determina a resposta e permite verificar a aprovação obrigatória, a rejeiçã
 de agentes desconhecidos e a rejeição de texto após o objeto JSON.
 Para testar um agente real, use o procedimento no [README](../../README.md#planejamento-via-acp).
 O teste controlado não mede a qualidade do plano, a frequência de respostas
-fora do formato ou a latência de um modelo real.
+fora do formato ou a latência de um modelo real. Quando um repositório é
+autorizado, um teste adicional verifica que a sessão de planejamento inicia em
+um worktree contendo os arquivos desse repositório; execute
+`mvn -Dtest=AcpPlanningTest#plannerReceivesSingleRepositoryAsWorktree test`.
 
 ## 10 · Handoff Git entre tarefas
 
 Hipótese: uma tarefa dependente pode trabalhar sobre os arquivos reais produzidos no mesmo repositório sem abandonar workspaces isolados. O teste controlado cria um repositório Git local, submete duas tarefas encadeadas e verifica que o commit da primeira vira o SHA de entrada da segunda. Execute `mvn -Dtest=LabTest#gitRepositoriesMaterializeDependencyArtifactsInDependentWorktree test` com Java 25.
 O teste usa agentes simulados e repositório local. Conflitos de merge, repositórios remotos autenticados, múltiplos repositórios, artefatos grandes e políticas de limpeza ainda dependem de experimentos adicionais.
+
+## 11 · Observabilidade de sessões ACP
+
+Hipótese: a API pode expor resumos úteis sem reter todo o volume em memória, enquanto o workspace preserva o histórico completo. Os testes verificam eventos estruturados com `type`, `sessionId`, `timestamp` e `details`, além de `<workspace>/.orchestration/events.jsonl` com update ACP completo em JSON Lines. Execute `mvn -Dtest=LabTest#directDelegationProducesFileAndAcpEvidence,LabTest#sessionEventsExposeToolAndUsageDetails test`.
+O arquivo fica dentro do sandbox do agente e não é inviolável. Em repositórios Git, `.orchestration/` é excluído do handoff. A retenção em memória permanece limitada a 64 eventos por tarefa; `eventsOmitted` informa os descartes.
+
+## 12 · Gate de verificação com remediação
+
+Hipótese: uma tarefa não deve liberar dependentes apenas porque o agente encerrou o turno; critérios declarativos podem bloquear essa liberação e alimentar uma remediação limitada. Os testes criam repositório local e agente simulado: a primeira implementação falha no comando de aceite, a remediação cria o arquivo exigido e a segunda verificação libera o dependente; sem melhoria do artefato, as tentativas terminam como `INCOMPLETE` e o dependente fica `SKIPPED`. Execute `mvn -Dtest=LabTest#acceptanceFailureTriggersRemediationBeforeReleasingDependency,LabTest#exhaustedAcceptanceMarksIncompleteAndSkipsDependency test` com Java 25.
+
+Os verificadores atuais são genéricos (`command` e `artifact-policy`). Eles não implementam SDD4J nem julgamento semântico; essas políticas precisam ser expostas pelo repositório como comandos ou por um verificador futuro. Tarefas sem `acceptance` continuam compatíveis com o comportamento anterior.
