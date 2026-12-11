@@ -14,6 +14,7 @@ interface LabConfig {
     Path workspaceRoot();
     @WithDefault("repository-cache") Path repositoryCacheRoot();
     Duration permissionTimeout();
+    @WithDefault("60m") Duration acpPromptTimeout();
     boolean llmEnabled();
     Optional<String> planningAgent();
     Map<String, Agent> agents();

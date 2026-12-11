@@ -1,6 +1,6 @@
 # Viabilidade técnica
 
-Rodada de 11 de dezembro de 2026. Java 25.0.1, Maven 3.9.11, Quarkus 3.32.3, Quarkus LangChain4j 1.7.4 (LangChain4j 1.11.0), ACP SDK 0.83.0. `mvn verify` passou com onze testes HTTP em Quarkus Test. O cliente usa stdio real tanto para subprocessos simulados quanto para o adaptador Codex.
+Rodada de 11 de dezembro de 2026. Java 25.0.1, Maven 3.9.11, Quarkus 3.32.3, Quarkus LangChain4j 1.7.4 (LangChain4j 1.11.0), ACP SDK 0.83.0. `mvn verify` passou com dezessete testes HTTP em Quarkus Test. O cliente usa stdio real tanto para subprocessos simulados quanto para o adaptador Codex.
 
 | Experimento | Evidência | Limite ou próximo passo |
 |---|---|---|
@@ -26,3 +26,15 @@ Referência anterior: [matriz ACP](https://github.com/dearrudam/acp-experiments/
 | Integração | Evidência | Limitação |
 |---|---|---|
 | Cache bare, worktree por tarefa e commit de resultado | `LabTest#gitRepositoriesMaterializeDependencyArtifactsInDependentWorktree` cria repositório local real e verifica SHA encadeado, ref namespaced e arquivo presente no worktree dependente | Sem limpeza automática, sem política de artefatos grandes/secretos, sem teste de conflitos ou remote autenticado; commits entre repositórios diferentes não são mesclados |
+
+### Observabilidade de sessões
+
+| Integração | Evidência | Limitação |
+|---|---|---|
+| Eventos estruturados na API e JSONL no workspace | Testes verificam `type`, `sessionId`, `timestamp`, `details`, texto de mensagem, detalhes de ferramenta e `<workspace>/.orchestration/events.jsonl` | Resumo em memória limitado a 64 itens; log fica no sandbox e pode ser alterado pelo agente; payloads podem conter dados sensíveis |
+
+### Gate de verificação e remediação
+
+| Integração | Evidência | Limitação |
+|---|---|---|
+| Critérios `command` e `artifact-policy`, materialização do commit para verificação, remediação limitada e estados `INCOMPLETE`/`BLOCKED` | `LabTest#acceptanceFailureTriggersRemediationBeforeReleasingDependency`, `LabTest#exhaustedAcceptanceMarksIncompleteAndSkipsDependency` e `LabTest#rejectsInvalidAcceptanceCriteria` usam repositório local, comandos reais e agentes simulados | Ainda não há verificador `agent-review`; critérios semânticos dependem de comandos do repositório ou de futuras políticas plugáveis; tarefas sem `acceptance` preservam o comportamento antigo |

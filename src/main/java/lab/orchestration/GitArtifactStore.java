@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -64,6 +65,7 @@ class GitArtifactStore {
         try {
             git(repository.cache(), List.of("worktree", "add", "--detach", workspace.toString(), start));
             try {
+                excludeOrchestrationMetadata(workspace);
                 for (String commit : commits.stream().skip(1).toList()) {
                     git(workspace, identified(List.of("merge", "--no-edit", commit)));
                 }
@@ -75,6 +77,22 @@ class GitArtifactStore {
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    private static void excludeOrchestrationMetadata(Path workspace) throws IOException, InterruptedException {
+        String gitDirText = gitOutput(workspace, List.of("rev-parse", "--git-common-dir"));
+        Path gitDir = Path.of(gitDirText);
+        if (!gitDir.isAbsolute()) {
+            gitDir = workspace.resolve(gitDir).normalize();
+        }
+        Path exclude = gitDir.resolve("info").resolve("exclude");
+        Files.createDirectories(exclude.getParent());
+        String marker = "/.orchestration/";
+        String existing = Files.exists(exclude) ? Files.readString(exclude) : "";
+        if (!existing.lines().anyMatch(marker::equals)) {
+            String prefix = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
+            Files.writeString(exclude, prefix + marker + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         }
     }
 

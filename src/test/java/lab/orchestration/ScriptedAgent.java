@@ -27,6 +27,9 @@ public final class ScriptedAgent {
                 .promptHandler((request, context) -> {
                     String text = ((TextContent) request.prompt().getFirst()).text();
                     if (text.contains("Apenas planeje.")) {
+                        if (text.contains("PLANNER_EXPECT_REPO_FILE") && !Files.isRegularFile(Path.of("seed.txt"))) {
+                            return Mono.just(new PromptResponse(StopReason.REFUSAL));
+                        }
                         String plan = """
                                 {"goal":"Demo ACP","tasks":[
                                 {"id":"write","agentId":"codex","instruction":"WRITE_FIXTURE","dependsOn":[]}]}
@@ -53,6 +56,18 @@ public final class ScriptedAgent {
                     }
                     String instruction = text.lines().filter(line -> line.startsWith("Tarefa: "))
                             .findFirst().orElse("");
+                    if (instruction.equals("Tarefa: IMPLEMENT_WITH_ACCEPTANCE")) {
+                        try {
+                            Files.writeString(Path.of("implementation.txt"), "implementation\n");
+                            if (text.contains("REMEDIATION_ATTEMPT")) {
+                                Files.writeString(Path.of("ready.txt"), "ready\n");
+                            }
+                        } catch (IOException error) {
+                            throw new UncheckedIOException(error);
+                        }
+                        return context.sendMessage((text.contains("REMEDIATION_ATTEMPT") ? "remediado" : "implementado")
+                                + "\n" + text).thenReturn(new PromptResponse(StopReason.END_TURN));
+                    }
                     boolean commit = instruction.equals("Tarefa: WRITE_AND_COMMIT_REPO_FILE");
                     if (commit || instruction.equals("Tarefa: WRITE_REPO_FILE")) {
                         try {

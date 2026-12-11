@@ -7,6 +7,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.ws.rs.ClientErrorException;
 import jakarta.ws.rs.NotFoundException;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -26,17 +27,20 @@ import java.util.stream.Collectors;
 @ApplicationScoped
 class Orchestrator {
     enum Status {
-        PENDING, NEEDS_APPROVAL, RUNNING, COMPLETED, FAILED, REJECTED, CANCELLED, SKIPPED;
+        PENDING, NEEDS_APPROVAL, RUNNING, VERIFYING, REMEDIATING, COMPLETED, INCOMPLETE, BLOCKED,
+        FAILED, REJECTED, CANCELLED, SKIPPED;
         boolean terminal() {
             return switch (this) {
-                case COMPLETED, FAILED, REJECTED, CANCELLED, SKIPPED -> true;
+                case COMPLETED, INCOMPLETE, BLOCKED, FAILED, REJECTED, CANCELLED, SKIPPED -> true;
                 default -> false;
             };
         }
     }
 
+    record VerificationView(String status, int attempts, List<VerificationResult> results) {}
     record TaskView(String id, Status status, String repository, String workspace, AcpExecutor.Result result,
-                    String failure, GitArtifactStore.Artifact artifact, List<String> events) {}
+                    String failure, GitArtifactStore.Artifact artifact, VerificationView verification,
+                    List<AcpEvent> events, long eventsOmitted) {}
     record Permission(UUID id, String taskId, String title, List<PermissionOption> options) {}
     record Execution(UUID id, String mode, Plan plan, Status status, List<TaskView> tasks,
                      List<Permission> permissions) {}
@@ -45,15 +49,18 @@ class Orchestrator {
     private final LabConfig config;
     private final AcpExecutor executor;
     private final GitArtifactStore artifacts;
+    private final VerificationService verification;
     private final Map<UUID, Run> runs = new LinkedHashMap<>();
     private final Semaphore slots = new Semaphore(4, true);
     private final java.util.concurrent.ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
 
-    Orchestrator(AgentRegistry registry, LabConfig config, AcpExecutor executor, GitArtifactStore artifacts) {
+    Orchestrator(AgentRegistry registry, LabConfig config, AcpExecutor executor, GitArtifactStore artifacts,
+                 VerificationService verification) {
         this.registry = registry;
         this.config = config;
         this.executor = executor;
         this.artifacts = artifacts;
+        this.verification = verification;
         if (config.permissionTimeout().isNegative() || config.permissionTimeout().isZero()
                 || config.permissionTimeout().compareTo(java.time.Duration.ofSeconds(30)) > 0) {
             throw new IllegalArgumentException("permission-timeout precisa estar entre 0 e 30 segundos.");
@@ -66,6 +73,11 @@ class Orchestrator {
                 .collect(Collectors.toSet());
         var prepared = artifacts.prepare(plan.repositories().stream()
                 .filter(repository -> usedRepositories.contains(repository.id())).toList());
+        return submit(plan, mode, needsApproval, prepared);
+    }
+
+    Run submit(Plan plan, String mode, boolean needsApproval, GitArtifactStore.Prepared prepared) {
+        plan = PlanValidator.validate(plan, registry.agents().keySet());
         Run run;
         synchronized (this) {
             if (runs.size() >= 64) {
@@ -106,7 +118,7 @@ class Orchestrator {
     private static final class TaskState {
         final Plan.Task definition;
         final CancellationSignal cancel = new CancellationSignal();
-        final List<String> events = new ArrayList<>();
+        final List<AcpEvent> events = new ArrayList<>();
         Status status = Status.PENDING;
         boolean approved;
         Path workspace;
@@ -114,14 +126,20 @@ class Orchestrator {
         GitArtifactStore.Artifact artifact;
         AcpExecutor.Result result;
         String failure;
+        final List<VerificationResult> verificationResults = new ArrayList<>();
+        long eventsOmitted;
 
         TaskState(Plan.Task definition) {
             this.definition = definition;
         }
 
         TaskView view() {
+            VerificationView verificationView = verificationResults.isEmpty() ? null
+                    : new VerificationView(verificationResults.getLast().status().name(), verificationResults.size(),
+                            List.copyOf(verificationResults));
             return new TaskView(definition.id(), status, definition.repository(),
-                    workspace == null ? null : workspace.toString(), result, failure, artifact, List.copyOf(events));
+                    workspace == null ? null : workspace.toString(), result, failure, artifact, verificationView,
+                    List.copyOf(events), eventsOmitted);
         }
     }
 
@@ -292,13 +310,26 @@ class Orchestrator {
             task.artifact = artifact;
         }
 
-        synchronized void recordEvent(TaskState task, String event) {
+        synchronized void recordEvent(TaskState task, AcpEvent event) {
             if (task.events.size() < 64) {
                 task.events.add(event);
+            } else {
+                task.eventsOmitted++;
             }
         }
 
-        synchronized void finish(TaskState task, AcpExecutor.Result result, String failure) {
+        synchronized void markVerificationPhase(TaskState task, Status phase) {
+            if (!task.status.terminal()) {
+                task.status = phase;
+            }
+        }
+
+        synchronized void recordVerification(TaskState task, VerificationResult result) {
+            task.verificationResults.add(result);
+        }
+
+        synchronized void finish(TaskState task, AcpExecutor.Result result, String failure,
+                                 VerificationResult verificationResult) {
             task.result = result;
             task.failure = failure;
             if (cancelling || task.cancel.isCancelled()
@@ -306,6 +337,13 @@ class Orchestrator {
                 task.status = Status.CANCELLED;
             } else if (failure != null || result == null || !"end_turn".equals(result.stopReason())) {
                 task.status = Status.FAILED;
+            } else if (verificationResult != null) {
+                task.status = switch (verificationResult.status()) {
+                    case PASSED -> Status.COMPLETED;
+                    case NOT_CONVERGED -> Status.INCOMPLETE;
+                    case BLOCKED -> Status.BLOCKED;
+                    case FAILED -> Status.FAILED;
+                };
             } else {
                 task.status = Status.COMPLETED;
             }
@@ -343,6 +381,7 @@ class Orchestrator {
         boolean globalSlot = false;
         AcpExecutor.Result result = null;
         String failure = null;
+        VerificationResult verificationResult = null;
         try {
             agentSlot = acquire(agent.slots(), task.cancel);
             if (agentSlot) {
@@ -362,11 +401,40 @@ class Orchestrator {
                     run.setMaterialized(task, materialized);
                 }
                 run.setWorkspace(task, workspace);
-                result = executor.execute(agent, workspace, prompt, task.cancel,
-                        event -> run.recordEvent(task, event), request -> run.permission(task, request));
-                if (repository != null && result != null && "end_turn".equals(result.stopReason())
-                        && !task.cancel.isCancelled()) {
-                    run.setArtifact(task, artifacts.capture(repository, run.id, task.definition.id(), materialized));
+
+                int maxAttempts = task.definition.acceptance() == null ? 1 : task.definition.acceptance().maxAttempts();
+                String currentPrompt = prompt;
+                for (int attempt = 1; attempt <= maxAttempts && !task.cancel.isCancelled(); attempt++) {
+                    if (attempt > 1) {
+                        run.markVerificationPhase(task, Status.REMEDIATING);
+                        run.recordEvent(task, AcpEventFactory.lifecycle("remediation_started", null,
+                                Map.of("attempt", attempt, "maxAttempts", maxAttempts)));
+                    }
+                    result = executor.execute(agent, workspace, currentPrompt, task.cancel,
+                            event -> run.recordEvent(task, event), request -> run.permission(task, request));
+                    if (result == null || !"end_turn".equals(result.stopReason()) || task.cancel.isCancelled()) {
+                        break;
+                    }
+                    if (repository != null) {
+                        run.setArtifact(task, artifacts.capture(repository, run.id, task.definition.id(), materialized));
+                    }
+                    if (task.definition.acceptance() == null) {
+                        break;
+                    }
+
+                    run.markVerificationPhase(task, Status.VERIFYING);
+                    Path verificationWorkspace = verificationWorkspace(task, repository, workspace, root, attempt);
+                    verificationResult = verification.verify(verificationWorkspace, task.definition.acceptance(), attempt);
+                    run.recordVerification(task, verificationResult);
+                    VerificationResult completed = verificationResult;
+                    run.recordEvent(task, AcpEventFactory.lifecycle("verification_completed", null,
+                            Map.of("attempt", attempt, "status", completed.status().name(),
+                                    "blockers", completed.blockers().size())));
+
+                    if (verificationResult.status() != VerificationResult.Status.NOT_CONVERGED || attempt == maxAttempts) {
+                        break;
+                    }
+                    currentPrompt = remediationPrompt(prompt, verificationResult, attempt + 1);
                 }
             }
         } catch (InterruptedException interrupted) {
@@ -387,8 +455,45 @@ class Orchestrator {
             if (agentSlot) {
                 agent.slots().release();
             }
-            run.finish(task, result, failure);
+            run.finish(task, result, failure, verificationResult);
         }
+    }
+
+    private Path verificationWorkspace(TaskState task, GitArtifactStore.RepositoryState repository, Path workspace,
+                                       Path root, int attempt) throws IOException, InterruptedException {
+        if (repository == null || task.artifact == null) {
+            return workspace;
+        }
+        var definition = new Plan.Task(task.definition.id() + "-verify-" + attempt, "verification",
+                "verificação de artefato", List.of(), false, task.definition.repository());
+        return artifacts.materialize(repository, definition, List.of(task.artifact), root).workspace();
+    }
+
+    private static String remediationPrompt(String originalPrompt, VerificationResult verification, int nextAttempt) {
+        var text = new StringBuilder(originalPrompt)
+                .append("\n\nREMEDIATION_ATTEMPT ").append(nextAttempt)
+                .append(": a tentativa anterior não convergiu. Corrija somente os bloqueadores abaixo, sem expandir escopo.");
+        for (var blocker : verification.blockers()) {
+            text.append("\n- ").append(blocker.code()).append(": ").append(limit(blocker.message(), 300));
+        }
+        for (var check : verification.checks()) {
+            if (!"PASSED".equals(check.status())) {
+                text.append("\n  verificação ").append(check.type()).append(": ")
+                        .append(check.status()).append(" — ").append(limit(check.detail(), 250));
+                if (check.output() != null && !check.output().isBlank()) {
+                    text.append("\n  saída: ").append(limit(check.output(), 500));
+                }
+            }
+        }
+        text.append("\nDepois de corrigir, execute as verificações relevantes antes de terminar.");
+        return text.toString();
+    }
+
+    private static String limit(String text, int length) {
+        if (text == null || text.length() <= length) {
+            return text == null ? "" : text.replace('\n', ' ');
+        }
+        return text.substring(0, length).replace('\n', ' ') + "...";
     }
 
     private static boolean acquire(Semaphore semaphore, CancellationSignal cancel) throws InterruptedException {
