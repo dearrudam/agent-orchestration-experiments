@@ -58,7 +58,7 @@ class AcpPlanner {
         } catch (JsonProcessingException error) {
             throw new ServerErrorException("O agente ACP retornou um plano JSON inválido.", 502, error);
         } catch (IOException error) {
-            throw new ServiceUnavailableException("Não foi possível criar o workspace de planejamento.", error);
+            throw new ServerErrorException("Não foi possível criar o workspace de planejamento.", 503, error);
         } catch (ServerErrorException error) {
             throw error;
         } catch (RuntimeException error) {
